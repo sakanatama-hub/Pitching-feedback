@@ -505,7 +505,7 @@ def render_release_section_block(
         st.plotly_chart(fig_rel_avg, use_container_width=True, key=f"{key_prefix}_rel_avg")
 
     with rel_col3:
-        st.write("▼ 球種別リリース範囲")
+        st.write("▼ 球種別リリース範囲（日内ばらつきの平均）")
         fig_rel_range = go.Figure()
 
         add_pitcher_url_background(fig_rel_range, is_right_hand)
@@ -521,8 +521,16 @@ def render_release_section_block(
                 mean_x = float(group[c_rs].mean())
                 mean_y = float(group[c_rh].mean())
 
-                max_w_cm = (group[c_rs].max() - group[c_rs].min()) * 100
-                max_h_cm = (group[c_rh].max() - group[c_rh].min()) * 100
+                if 'Date' in group.columns and not group['Date'].dropna().empty:
+                    daily_spreads = group.groupby('Date').agg(
+                        w_cm=(c_rs, lambda s: (s.max() - s.min()) * 100),
+                        h_cm=(c_rh, lambda s: (s.max() - s.min()) * 100)
+                    )
+                    avg_w_cm = float(daily_spreads['w_cm'].mean()) if not daily_spreads.empty else 0.0
+                    avg_h_cm = float(daily_spreads['h_cm'].mean()) if not daily_spreads.empty else 0.0
+                else:
+                    avg_w_cm = float((group[c_rs].max() - group[c_rs].min()) * 100)
+                    avg_h_cm = float((group[c_rh].max() - group[c_rh].min()) * 100)
 
                 std_x = group[c_rs].std() if len(group) > 1 else 0.03
                 std_y = group[c_rh].std() if len(group) > 1 else 0.03
@@ -542,7 +550,7 @@ def render_release_section_block(
                     line=dict(color=color, width=2)
                 ))
 
-                legend_label = f"<b>{pt}</b><br>左右幅: {max_w_cm:.1f}cm<br>高さ幅: {max_h_cm:.1f}cm"
+                legend_label = f"<b>{pt}</b><br>日内平均左右幅: {avg_w_cm:.1f}cm<br>日内平均高さ幅: {avg_h_cm:.1f}cm"
 
                 fig_rel_range.add_trace(go.Scatter(
                     x=[None], y=[None],
