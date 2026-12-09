@@ -86,6 +86,31 @@ def standardize_pitch_types(df):
             df.loc[mask_fastball, col] = 'Fastball'
     return df
 
+def normalize_batter_side(val):
+    """打者左右（対右打者・対左打者）を正規化する関数"""
+    if pd.isna(val):
+        return "未記録"
+    s = str(val).strip().lower()
+    if s in ["r", "right", "右", "対右", "対右打者", "rhb", "rhh"]:
+        return "対右打者"
+    if s in ["l", "left", "左", "対左", "対左打者", "lhb", "lhh"]:
+        return "対左打者"
+    if "右" in s or s.startswith("r"):
+        return "対右打者"
+    if "左" in s or s.startswith("l"):
+        return "対左打者"
+    return "未記録"
+
+def ensure_batter_side_column(df):
+    """データフレームに正規化された BatterSide 列を付与する関数"""
+    if df.empty:
+        return df
+    if 'BatterSide' not in df.columns:
+        df['BatterSide'] = "未記録"
+    else:
+        df['BatterSide'] = df['BatterSide'].apply(normalize_batter_side)
+    return df
+
 def load_data_from_github(file_path):
     if not GITHUB_TOKEN:
         st.error("【設定エラー】StreamlitのSecretsにトークンが設定されていないか、読み込めていません。")
@@ -256,7 +281,13 @@ COLUMN_MAP = {
     'Extension [m]': 'Extension',
     'VertRelAngle': 'VertRelAngle',
     'VerticalReleaseAngle': 'VertRelAngle',
-    'Vertical Release Angle': 'VertRelAngle'
+    'Vertical Release Angle': 'VertRelAngle',
+    'BatterSide': 'BatterSide',
+    'Batter Side': 'BatterSide',
+    'Bats': 'BatterSide',
+    'HitSide': 'BatterSide',
+    'BatterStand': 'BatterSide',
+    '打席': 'BatterSide'
 }
 
 def time_to_degrees(time_str):
@@ -363,6 +394,365 @@ def add_extension_url_background(fig):
     img_src = get_processed_extension_silhouette_b64()
     if img_src:
         fig.add_layout_image(dict(source=img_src, xref="x", yref="y", x=-0.12, y=2.05, sizex=2.15, sizey=2.05, xanchor="left", yanchor="top", sizing="stretch", opacity=0.40, layer="below"))
+
+def render_release_section_block(
+    df_sub, c_rh, c_rs, c_vel, hand, is_right_hand,
+    symbol_map_dict, category_orders_dict, month_color_map,
+    team_display_rs, team_avg_rh, key_prefix
+):
+    """リリース位置セクション（全投球・球種別平均・球種別リリース範囲・月毎平均）を描画するヘルパー"""
+    if c_rh not in df_sub.columns or c_rs not in df_sub.columns or df_sub[[c_rh, c_rs]].dropna().empty:
+        st.info("ℹ️ この条件に該当するリリース位置データがありません。")
+        return
+
+    rel_col1, rel_col2, rel_col3 = st.columns(3)
+
+    hover_items_rel = ['ID', 'Date', 'Data Type', c_vel, c_rh, c_rs]
+    if 'Data Source' in df_sub.columns:
+        hover_items_rel.append('Data Source')
+    if 'BatterSide' in df_sub.columns:
+        hover_items_rel.append('BatterSide')
+
+    valid_rel_df = df_sub.dropna(subset=[c_rh, c_rs])
+    if not valid_rel_df.empty:
+        min_x, max_x = valid_rel_df[c_rs].min(), valid_rel_df[c_rs].max()
+        min_y, max_y = valid_rel_df[c_rh].min(), valid_rel_df[c_rh].max()
+        if is_right_hand:
+            x_range = [min(0.0, min_x - 0.1), max(1.2, max_x + 0.1)]
+        else:
+            x_range = [min(-1.2, min_x - 0.1), max(0.0, max_x + 0.1)]
+        y_range = [min(1.0, min_y - 0.1), max(2.2, max_y + 0.1)]
+    else:
+        x_range = [0.0, 1.2] if is_right_hand else [-1.2, 0.0]
+        y_range = [1.0, 2.2]
+
+    common_release_layout = dict(
+        plot_bgcolor='white',
+        height=400,
+        margin=dict(l=40, r=60, t=30, b=30),
+        yaxis=dict(scaleanchor="x", scaleratio=1, gridcolor='lightgray', dtick=0.1, range=y_range, title='高さ [m]'),
+        xaxis=dict(gridcolor='lightgray', dtick=0.2, range=x_range, title='左右 [m]')
+    )
+
+    sub_symbols = {s: s for s in valid_rel_df['Symbol'].unique()} if 'Symbol' in valid_rel_df.columns else symbol_map_dict
+
+    with rel_col1:
+        st.write("▼ 全投球リリース位置")
+        fig_rel_all = px.scatter(
+            valid_rel_df,
+            x=c_rs,
+            y=c_rh,
+            color='Pitch Type',
+            symbol='Symbol',
+            symbol_map=sub_symbols,
+            labels={c_rs: '左右 [m]', c_rh: '高さ [m]'},
+            color_discrete_map=COLOR_MAP_PITCH,
+            category_orders=category_orders_dict,
+            hover_data=hover_items_rel
+        )
+        add_pitcher_url_background(fig_rel_all, is_right_hand)
+
+        if team_display_rs is not None and team_avg_rh is not None:
+            fig_rel_all.add_trace(go.Scatter(
+                x=[team_display_rs],
+                y=[team_avg_rh],
+                mode='markers',
+                name='チーム平均',
+                marker=dict(size=18, color='black', symbol='star', line=dict(width=1, color='white')),
+                hoverinfo='text',
+                hovertext=f"チーム平均<br>高さ: {team_avg_rh:.2f}m<br>左右: {team_display_rs:.2f}m"
+            ))
+
+        fig_rel_all.add_hline(y=0, line_width=2, line_color="black")
+        fig_rel_all.add_vline(x=0, line_dash="dash", line_color="gray")
+        fig_rel_all.update_layout(**common_release_layout)
+        st.plotly_chart(fig_rel_all, use_container_width=True, key=f"{key_prefix}_rel_all")
+
+    with rel_col2:
+        st.write("▼ 球種別平均リリース位置")
+        rel_stats = valid_rel_df.groupby('Pitch Type').agg({c_rs: 'mean', c_rh: 'mean'}).reset_index()
+        rel_stats = add_symbol_column(rel_stats, is_right_hand)
+        rel_stats_symbol_map = {s: s for s in rel_stats['Symbol'].unique()}
+
+        fig_rel_avg = px.scatter(
+            rel_stats,
+            x=c_rs,
+            y=c_rh,
+            color='Pitch Type',
+            symbol='Symbol',
+            symbol_map=rel_stats_symbol_map,
+            labels={c_rs: '左右 [m]', c_rh: '高さ [m]'},
+            color_discrete_map=COLOR_MAP_PITCH,
+            category_orders=category_orders_dict
+        )
+        add_pitcher_url_background(fig_rel_avg, is_right_hand)
+
+        if team_display_rs is not None and team_avg_rh is not None:
+            fig_rel_avg.add_trace(go.Scatter(
+                x=[team_display_rs],
+                y=[team_avg_rh],
+                mode='markers',
+                name='チーム平均',
+                marker=dict(size=18, color='black', symbol='star', line=dict(width=1, color='white')),
+                hoverinfo='text',
+                hovertext=f"チーム平均<br>高さ: {team_avg_rh:.2f}m<br>左右: {team_display_rs:.2f}m"
+            ))
+
+        fig_rel_avg.update_traces(marker=dict(size=15))
+        fig_rel_avg.add_hline(y=0, line_width=2, line_color="black")
+        fig_rel_avg.add_vline(x=0, line_dash="dash", line_color="gray")
+        fig_rel_avg.update_layout(**common_release_layout)
+        st.plotly_chart(fig_rel_avg, use_container_width=True, key=f"{key_prefix}_rel_avg")
+
+    with rel_col3:
+        st.write("▼ 球種別リリース範囲")
+        fig_rel_range = go.Figure()
+
+        add_pitcher_url_background(fig_rel_range, is_right_hand)
+        valid_rel_pt_df = valid_rel_df.dropna(subset=['Pitch Type'])
+        shapes_list = []
+
+        grouped_pt = {pt: grp for pt, grp in valid_rel_pt_df.groupby('Pitch Type')}
+        ordered_pts = sort_pitch_types(list(grouped_pt.keys()))
+
+        for pt in ordered_pts:
+            group = grouped_pt[pt]
+            if len(group) >= 1:
+                mean_x = float(group[c_rs].mean())
+                mean_y = float(group[c_rh].mean())
+
+                max_w_cm = (group[c_rs].max() - group[c_rs].min()) * 100
+                max_h_cm = (group[c_rh].max() - group[c_rh].min()) * 100
+
+                std_x = group[c_rs].std() if len(group) > 1 else 0.03
+                std_y = group[c_rh].std() if len(group) > 1 else 0.03
+
+                rx = float(max(std_x * 1.8, 0.035) if not np.isnan(std_x) else 0.035)
+                ry = float(max(std_y * 1.8, 0.035) if not np.isnan(std_y) else 0.035)
+
+                color = get_pitch_color(pt)
+
+                shapes_list.append(dict(
+                    type="circle",
+                    xref="x", yref="y",
+                    x0=mean_x - rx, y0=mean_y - ry,
+                    x1=mean_x + rx, y1=mean_y + ry,
+                    fillcolor=color,
+                    opacity=0.35,
+                    line=dict(color=color, width=2)
+                ))
+
+                legend_label = f"<b>{pt}</b><br>左右幅: {max_w_cm:.1f}cm<br>高さ幅: {max_h_cm:.1f}cm"
+
+                fig_rel_range.add_trace(go.Scatter(
+                    x=[None], y=[None],
+                    mode='markers',
+                    name=legend_label,
+                    marker=dict(size=12, color=color)
+                ))
+
+        fig_rel_range.add_hline(y=0, line_width=2, line_color="black")
+        fig_rel_range.add_vline(x=0, line_dash="dash", line_color="gray")
+
+        layout_args_range = common_release_layout.copy()
+        layout_args_range['shapes'] = shapes_list
+        fig_rel_range.update_layout(**layout_args_range)
+        st.plotly_chart(fig_rel_range, use_container_width=True, key=f"{key_prefix}_rel_range")
+
+    # --- 📍 月毎の平均リリース位置グラフ（球種選択可能・統一カラーマップ適用・文字なし仕様） ---
+    st.write("▼ 月毎の平均リリース位置（投手目線 / 球種選択可能）")
+    all_pts_sub = sort_pitch_types(df_sub['Pitch Type'].dropna().unique().tolist())
+
+    selected_month_rel_pts = st.multiselect(
+        "月別リリース位置グラフに表示する球種を選択してください（複数選択可）",
+        options=all_pts_sub,
+        default=all_pts_sub,
+        key=f"{key_prefix}_month_rel_pitch_selector"
+    )
+
+    if selected_month_rel_pts:
+        df_rel_month = df_sub[df_sub['Pitch Type'].isin(selected_month_rel_pts)].dropna(subset=[c_rh, c_rs, 'Date']).copy()
+        if not df_rel_month.empty:
+            df_rel_month['Month'] = pd.to_datetime(df_rel_month['Date']).dt.strftime('%Y-%m')
+            rel_month_avg = df_rel_month.groupby(['Month', 'Pitch Type']).agg({c_rs: 'mean', c_rh: 'mean'}).reset_index()
+
+            fig_rel_month = px.scatter(
+                rel_month_avg,
+                x=c_rs,
+                y=c_rh,
+                color='Month',
+                symbol='Pitch Type',
+                labels={c_rs: '左右 [m]', c_rh: '高さ [m]', 'Month': '月', 'Pitch Type': '球種'},
+                color_discrete_map=month_color_map,
+                hover_data=['Month', 'Pitch Type']
+            )
+            add_pitcher_url_background(fig_rel_month, is_right_hand)
+
+            if team_display_rs is not None and team_avg_rh is not None:
+                fig_rel_month.add_trace(go.Scatter(
+                    x=[team_display_rs],
+                    y=[team_avg_rh],
+                    mode='markers',
+                    name='チーム平均',
+                    marker=dict(size=18, color='black', symbol='star', line=dict(width=1, color='white')),
+                    hoverinfo='text',
+                    hovertext=f"チーム平均<br>高さ: {team_avg_rh:.2f}m<br>左右: {team_display_rs:.2f}m"
+                ))
+
+            fig_rel_month.update_traces(marker=dict(size=16))
+            fig_rel_month.add_hline(y=0, line_width=2, line_color="black")
+            fig_rel_month.add_vline(x=0, line_dash="dash", line_color="gray")
+            fig_rel_month.update_layout(**common_release_layout)
+            st.plotly_chart(fig_rel_month, use_container_width=True, key=f"{key_prefix}_rel_month_avg")
+        else:
+            st.info("選択された条件に一致するリリースデータがありません。")
+    else:
+        st.info("💡 月別リリース位置に表示する球種を選択してください。")
+
+
+def render_extension_section_block(
+    df_sub, c_ext, c_rh, c_vel, is_right_hand,
+    symbol_map_dict, category_orders_dict, month_color_map, key_prefix
+):
+    """エクステンション分析セクションを描画するヘルパー"""
+    if c_ext not in df_sub.columns or c_rh not in df_sub.columns or df_sub[[c_ext, c_rh]].dropna().empty:
+        st.info("ℹ️ この条件に該当するエクステンションデータがありません。")
+        return
+
+    ext_x_range = [0.0, 2.5]
+    ext_y_range = [0.0, 2.2]
+
+    ext_col1, ext_col2 = st.columns(2)
+
+    hover_items_ext = ['ID', 'Date', 'Data Type', c_vel, c_ext, c_rh]
+    if 'Data Source' in df_sub.columns:
+        hover_items_ext.append('Data Source')
+    if 'BatterSide' in df_sub.columns:
+        hover_items_ext.append('BatterSide')
+
+    valid_ext_df = df_sub.dropna(subset=[c_ext, c_rh])
+    sub_symbols = {s: s for s in valid_ext_df['Symbol'].unique()} if 'Symbol' in valid_ext_df.columns else symbol_map_dict
+
+    with ext_col1:
+        st.write("▼ プレート起点のエクステンション × リリース高さ（全投球）")
+        fig_ext_scatter = px.scatter(
+            valid_ext_df,
+            x=c_ext,
+            y=c_rh,
+            color='Pitch Type',
+            symbol='Symbol',
+            symbol_map=sub_symbols,
+            range_x=ext_x_range,
+            range_y=ext_y_range,
+            labels={c_ext: 'エクステンション [m]', c_rh: '高さ [m]'},
+            color_discrete_map=COLOR_MAP_PITCH,
+            category_orders=category_orders_dict,
+            hover_data=hover_items_ext
+        )
+        add_extension_url_background(fig_ext_scatter)
+
+        fig_ext_scatter.add_vline(x=0, line_width=2, line_color="black")
+        fig_ext_scatter.add_hline(y=0, line_width=2, line_color="black")
+        fig_ext_scatter.update_layout(
+            plot_bgcolor='white',
+            height=400,
+            xaxis=dict(gridcolor='lightgray', dtick=0.5, title='エクステンション [m]'),
+            yaxis=dict(gridcolor='lightgray', dtick=0.5, range=ext_y_range, title='高さ [m]')
+        )
+        st.plotly_chart(fig_ext_scatter, use_container_width=True, key=f"{key_prefix}_ext_scatter")
+
+    with ext_col2:
+        st.write("▼ 球種別平均（エクステンション × リリース高さ）")
+        ext_avg_stats = valid_ext_df.groupby('Pitch Type').agg({
+            c_ext: 'mean',
+            c_rh: 'mean'
+        }).reset_index()
+        ext_avg_stats = add_symbol_column(ext_avg_stats, is_right_hand)
+        ext_avg_symbol_map = {s: s for s in ext_avg_stats['Symbol'].unique()}
+
+        fig_ext_avg = px.scatter(
+            ext_avg_stats,
+            x=c_ext,
+            y=c_rh,
+            color='Pitch Type',
+            symbol='Symbol',
+            symbol_map=ext_avg_symbol_map,
+            range_x=ext_x_range,
+            range_y=ext_y_range,
+            labels={c_ext: 'エクステンション [m]', c_rh: '高さ [m]'},
+            color_discrete_map=COLOR_MAP_PITCH,
+            category_orders=category_orders_dict
+        )
+        add_extension_url_background(fig_ext_avg)
+
+        fig_ext_avg.update_traces(marker=dict(size=16))
+        fig_ext_avg.add_vline(x=0, line_width=2, line_color="black")
+        fig_ext_avg.add_hline(y=0, line_width=2, line_color="black")
+        fig_ext_avg.update_layout(
+            plot_bgcolor='white',
+            height=400,
+            xaxis=dict(gridcolor='lightgray', dtick=0.5, title='エクステンション [m]'),
+            yaxis=dict(gridcolor='lightgray', dtick=0.5, range=ext_y_range, title='高さ [m]')
+        )
+        st.plotly_chart(fig_ext_avg, use_container_width=True, key=f"{key_prefix}_ext_avg")
+
+    # --- 📏 月毎のエクステンション分析グラフ（2種類・統一カラーマップ適用） ---
+    st.divider()
+    st.write("▼ 月毎のエクステンション推移グラフ（個別プロット ＆ 平均折れ線）")
+
+    df_ext_trend = df_sub.dropna(subset=[c_ext, 'Date']).copy()
+    df_ext_trend['Month'] = pd.to_datetime(df_ext_trend['Date']).dt.strftime('%Y-%m')
+    df_ext_trend = df_ext_trend.sort_values('Date').reset_index(drop=True)
+    df_ext_trend['Pitch_Index'] = df_ext_trend.index + 1
+
+    ext_sub_col1, ext_sub_col2 = st.columns(2)
+
+    with ext_sub_col1:
+        st.write("▼ 個別投球プロット（全投球の推移）")
+        fig_ext_all_plot = px.scatter(
+            df_ext_trend,
+            x='Pitch_Index',
+            y=c_ext,
+            color='Month',
+            labels={'Pitch_Index': '投球数 (球目)', c_ext: 'エクステンション [m]', 'Month': '月'},
+            color_discrete_map=month_color_map,
+            hover_data=['Date', c_vel, 'Pitch Type']
+        )
+        fig_ext_all_plot.add_trace(go.Scatter(
+            x=df_ext_trend['Pitch_Index'],
+            y=df_ext_trend[c_ext],
+            mode='lines',
+            line=dict(color='gray', width=1, dash='dot'),
+            showlegend=False
+        ))
+        fig_ext_all_plot.update_layout(
+            plot_bgcolor='white',
+            height=400,
+            yaxis=dict(gridcolor='lightgray', title='エクステンション [m]'),
+            xaxis=dict(gridcolor='lightgray', title='投球数 (球目)')
+        )
+        st.plotly_chart(fig_ext_all_plot, use_container_width=True, key=f"{key_prefix}_ext_all_plot")
+
+    with ext_sub_col2:
+        st.write("▼ 月毎の平均推移（平均プロットを線で繋いだグラフ）")
+        ext_month_avg = df_ext_trend.groupby('Month').agg({c_ext: 'mean'}).reset_index()
+
+        fig_ext_line = px.line(
+            ext_month_avg,
+            x='Month',
+            y=c_ext,
+            markers=True,
+            labels={'Month': '月', c_ext: '平均エクステンション [m]'},
+        )
+        fig_ext_line.update_traces(line=dict(width=3, color='#E60000'), marker=dict(size=10))
+        fig_ext_line.update_layout(
+            plot_bgcolor='white',
+            height=400,
+            yaxis=dict(gridcolor='lightgray', title='平均エクステンション [m]'),
+            xaxis=dict(gridcolor='lightgray', title='月')
+        )
+        st.plotly_chart(fig_ext_line, use_container_width=True, key=f"{key_prefix}_ext_line_avg")
+
 
 # --- タブ構造 ---
 tab1, tab2 = st.tabs(["📊 分析フィードバック", "📥 投手データ登録・削除"])
@@ -486,6 +876,7 @@ with tab2:
                     new_df['Data Source'] = data_source
                     
                     new_df = standardize_pitch_types(new_df)
+                    new_df = ensure_batter_side_column(new_df)
                     
                     cols_to_num = ['Spin Rate', 'Spin Efficiency', 'VB', 'HB', 'Velocity', 'RelHeight', 'RelSide', 'Extension', 'VertRelAngle']
                     for c in cols_to_num:
@@ -644,6 +1035,7 @@ with tab1:
     
     df_all = st.session_state['pitch_df'].copy()
     df_all = standardize_pitch_types(df_all)
+    df_all = ensure_batter_side_column(df_all)
     
     if df_all.empty:
         st.info("データが未登録か、GitHubからロードできませんでした。「投手データ登録・削除」タブからアップロードしてください。")
@@ -742,6 +1134,7 @@ with tab1:
             
         if not df_base.empty:
             df_base = standardize_pitch_types(df_base)
+            df_base = ensure_batter_side_column(df_base)
             
             # 再度念のため加藤選手の場合の置換を確実に適用
             if "加藤" in str(p_name):
@@ -770,6 +1163,7 @@ with tab1:
             # --- 変化量・リリース用データ (常にトラックマンデータのみに固定) ---
             df_pos_source = df_base[df_base['Data Source'].astype(str).str.contains("Trackman")].copy()
             df_pos_source = standardize_pitch_types(df_pos_source)
+            df_pos_source = ensure_batter_side_column(df_pos_source)
             if "加藤" in str(p_name):
                 for col in ['Pitch Type', 'TaggedPitchType']:
                     if col in df_pos_source.columns:
@@ -919,7 +1313,7 @@ with tab1:
                     fig_avg.update_layout(plot_bgcolor='white', width=550, height=550, yaxis=dict(scaleanchor="x", scaleratio=1, gridcolor='lightgray'), xaxis=dict(gridcolor='lightgray'))
                     st.plotly_chart(fig_avg, use_container_width=False, key="chart_hb_vb_avg")
                 
-                # --- 📈 月別の変化量平均マップ（球種選択可能・統一カラーマップ適用） ---
+                # --- 📈 月別の変化量平均マップ（球種選択可能・統一カラーマップ適用・文字なし仕様） ---
                 st.divider()
                 st.subheader("📈 月別の変化量平均マップ（Trackman基準 / 球種選択可能）")
                 
@@ -969,207 +1363,40 @@ with tab1:
                 st.divider()
                 st.subheader(f"📍 リリース位置（投手目線 / {hand}投手・Trackmanデータのみ）")
                 
-                if c_rh in df_pos_source.columns and c_rs in df_pos_source.columns and not df_pos_source[[c_rh, c_rs]].dropna().empty:
-                    rel_col1, rel_col2, rel_col3 = st.columns(3)
-                    
-                    hover_items_rel = ['ID', 'Date', 'Data Type', c_vel, c_rh, c_rs]
-                    if 'Data Source' in df_pos_source.columns:
-                        hover_items_rel.append('Data Source')
-                        
-                    valid_rel_df = df_pos_source.dropna(subset=[c_rh, c_rs])
-                    if not valid_rel_df.empty:
-                        min_x, max_x = valid_rel_df[c_rs].min(), valid_rel_df[c_rs].max()
-                        min_y, max_y = valid_rel_df[c_rh].min(), valid_rel_df[c_rh].max()
-                        if is_right_hand:
-                            x_range = [min(0.0, min_x - 0.1), max(1.2, max_x + 0.1)]
-                        else:
-                            x_range = [min(-1.2, min_x - 0.1), max(0.0, max_x + 0.1)]
-                        y_range = [min(1.0, min_y - 0.1), max(2.2, max_y + 0.1)]
-                    else:
-                        x_range = [0.0, 1.2] if is_right_hand else [-1.2, 0.0]
-                        y_range = [1.0, 2.2]
-                    
-                    common_release_layout = dict(
-                        plot_bgcolor='white',
-                        height=400,
-                        margin=dict(l=40, r=60, t=30, b=30),
-                        yaxis=dict(scaleanchor="x", scaleratio=1, gridcolor='lightgray', dtick=0.1, range=y_range, title='高さ [m]'),
-                        xaxis=dict(gridcolor='lightgray', dtick=0.2, range=x_range, title='左右 [m]')
+                if view_type == "シートBTのみ":
+                    df_rhb = df_pos_source[df_pos_source['BatterSide'] == "対右打者"].copy()
+                    df_lhb = df_pos_source[df_pos_source['BatterSide'] == "対左打者"].copy()
+                    df_unknown_side = df_pos_source[df_pos_source['BatterSide'] == "未記録"].copy()
+
+                    st.markdown("#### 🆚 対右打者")
+                    render_release_section_block(
+                        df_rhb, c_rh, c_rs, c_vel, hand, is_right_hand,
+                        symbol_map_dict, category_orders_dict, month_color_map,
+                        team_display_rs, team_avg_rh, key_prefix="sheet_rhb"
                     )
-                    
-                    with rel_col1:
-                        st.write("▼ 全投球リリース位置")
-                        fig_rel_all = px.scatter(
-                            df_pos_source.dropna(subset=[c_rh, c_rs]),
-                            x=c_rs,
-                            y=c_rh,
-                            color='Pitch Type',
-                            symbol='Symbol',
-                            symbol_map=symbol_map_dict,
-                            labels={c_rs: '左右 [m]', c_rh: '高さ [m]'},
-                            color_discrete_map=COLOR_MAP_PITCH,
-                            category_orders=category_orders_dict,
-                            hover_data=hover_items_rel
-                        )
-                        add_pitcher_url_background(fig_rel_all, is_right_hand)
-                        
-                        if team_display_rs is not None and team_avg_rh is not None:
-                            fig_rel_all.add_trace(go.Scatter(
-                                x=[team_display_rs],
-                                y=[team_avg_rh],
-                                mode='markers',
-                                name='チーム平均',
-                                marker=dict(size=18, color='black', symbol='star', line=dict(width=1, color='white')),
-                                hoverinfo='text',
-                                hovertext=f"チーム平均<br>高さ: {team_avg_rh:.2f}m<br>左右: {team_display_rs:.2f}m"
-                            ))
-                        
-                        fig_rel_all.add_hline(y=0, line_width=2, line_color="black")
-                        fig_rel_all.add_vline(x=0, line_dash="dash", line_color="gray")
-                        fig_rel_all.update_layout(**common_release_layout)
-                        st.plotly_chart(fig_rel_all, use_container_width=True, key="chart_rel_all")
-                        
-                    with rel_col2:
-                        st.write("▼ 球種別平均リリース位置")
-                        rel_stats = df_pos_source.groupby('Pitch Type').agg({c_rs: 'mean', c_rh: 'mean'}).reset_index()
-                        rel_stats = add_symbol_column(rel_stats, is_right_hand)
-                        rel_stats_symbol_map = {s: s for s in rel_stats['Symbol'].unique()}
-                        
-                        fig_rel_avg = px.scatter(
-                            rel_stats,
-                            x=c_rs,
-                            y=c_rh,
-                            color='Pitch Type',
-                            symbol='Symbol',
-                            symbol_map=rel_stats_symbol_map,
-                            labels={c_rs: '左右 [m]', c_rh: '高さ [m]'},
-                            color_discrete_map=COLOR_MAP_PITCH,
-                            category_orders=category_orders_dict
-                        )
-                        add_pitcher_url_background(fig_rel_avg, is_right_hand)
-                        
-                        if team_display_rs is not None and team_avg_rh is not None:
-                            fig_rel_avg.add_trace(go.Scatter(
-                                x=[team_display_rs],
-                                y=[team_avg_rh],
-                                mode='markers',
-                                name='チーム平均',
-                                marker=dict(size=18, color='black', symbol='star', line=dict(width=1, color='white')),
-                                hoverinfo='text',
-                                hovertext=f"チーム平均<br>高さ: {team_avg_rh:.2f}m<br>左右: {team_display_rs:.2f}m"
-                            ))
-                        
-                        fig_rel_avg.update_traces(marker=dict(size=15))
-                        fig_rel_avg.add_hline(y=0, line_width=2, line_color="black")
-                        fig_rel_avg.add_vline(x=0, line_dash="dash", line_color="gray")
-                        fig_rel_avg.update_layout(**common_release_layout)
-                        st.plotly_chart(fig_rel_avg, use_container_width=True, key="chart_rel_avg")
-                        
-                    with rel_col3:
-                        st.write("▼ 球種別リリース範囲")
-                        fig_rel_range = go.Figure()
-                        
-                        add_pitcher_url_background(fig_rel_range, is_right_hand)
-                        valid_rel_df = df_pos_source.dropna(subset=[c_rh, c_rs, 'Pitch Type'])
-                        shapes_list = []
-                        
-                        grouped_pt = {pt: grp for pt, grp in valid_rel_df.groupby('Pitch Type')}
-                        ordered_pts = sort_pitch_types(list(grouped_pt.keys()))
-                        
-                        for pt in ordered_pts:
-                            group = grouped_pt[pt]
-                            if len(group) >= 1:
-                                mean_x = float(group[c_rs].mean())
-                                mean_y = float(group[c_rh].mean())
-                                
-                                max_w_cm = (group[c_rs].max() - group[c_rs].min()) * 100
-                                max_h_cm = (group[c_rh].max() - group[c_rh].min()) * 100
-                                
-                                std_x = group[c_rs].std() if len(group) > 1 else 0.03
-                                std_y = group[c_rh].std() if len(group) > 1 else 0.03
-                                
-                                rx = float(max(std_x * 1.8, 0.035) if not np.isnan(std_x) else 0.035)
-                                ry = float(max(std_y * 1.8, 0.035) if not np.isnan(std_y) else 0.035)
-                                
-                                color = get_pitch_color(pt)
-                                
-                                shapes_list.append(dict(
-                                    type="circle",
-                                    xref="x", yref="y",
-                                    x0=mean_x - rx, y0=mean_y - ry,
-                                    x1=mean_x + rx, y1=mean_y + ry,
-                                    fillcolor=color,
-                                    opacity=0.35,
-                                    line=dict(color=color, width=2)
-                                ))
-                                
-                                legend_label = f"<b>{pt}</b><br>左右幅: {max_w_cm:.1f}cm<br>高さ幅: {max_h_cm:.1f}cm"
-                                
-                                fig_rel_range.add_trace(go.Scatter(
-                                    x=[None], y=[None],
-                                    mode='markers',
-                                    name=legend_label,
-                                    marker=dict(size=12, color=color)
-                                ))
-                        
-                        fig_rel_range.add_hline(y=0, line_width=2, line_color="black")
-                        fig_rel_range.add_vline(x=0, line_dash="dash", line_color="gray")
-                        
-                        layout_args_range = common_release_layout.copy()
-                        layout_args_range['shapes'] = shapes_list
-                        fig_rel_range.update_layout(**layout_args_range)
-                        st.plotly_chart(fig_rel_range, use_container_width=True, key="chart_rel_range")
-                        
-                    # --- 📍 月毎の平均リリース位置グラフ（球種選択可能・統一カラーマップ適用） ---
-                    st.write("▼ 月毎の平均リリース位置（投手目線 / 球種選択可能）")
-                    
-                    selected_month_rel_pts = st.multiselect(
-                        "月別リリース位置グラフに表示する球種を選択してください（複数選択可）", 
-                        options=all_pts_month, 
-                        default=all_pts_month, 
-                        key="month_rel_pitch_selector"
+
+                    st.markdown("---")
+                    st.markdown("#### 🆚 対左打者")
+                    render_release_section_block(
+                        df_lhb, c_rh, c_rs, c_vel, hand, is_right_hand,
+                        symbol_map_dict, category_orders_dict, month_color_map,
+                        team_display_rs, team_avg_rh, key_prefix="sheet_lhb"
                     )
-                    
-                    if selected_month_rel_pts:
-                        df_rel_month = df_pos_source[df_pos_source['Pitch Type'].isin(selected_month_rel_pts)].dropna(subset=[c_rh, c_rs, 'Date']).copy()
-                        if not df_rel_month.empty:
-                            df_rel_month['Month'] = pd.to_datetime(df_rel_month['Date']).dt.strftime('%Y-%m')
-                            rel_month_avg = df_rel_month.groupby(['Month', 'Pitch Type']).agg({c_rs: 'mean', c_rh: 'mean'}).reset_index()
-                            
-                            fig_rel_month = px.scatter(
-                                rel_month_avg,
-                                x=c_rs,
-                                y=c_rh,
-                                color='Month',
-                                symbol='Pitch Type',
-                                labels={c_rs: '左右 [m]', c_rh: '高さ [m]', 'Month': '月', 'Pitch Type': '球種'},
-                                color_discrete_map=month_color_map,
-                                hover_data=['Month', 'Pitch Type']
-                            )
-                            add_pitcher_url_background(fig_rel_month, is_right_hand)
-                            
-                            if team_display_rs is not None and team_avg_rh is not None:
-                                fig_rel_month.add_trace(go.Scatter(
-                                    x=[team_display_rs],
-                                    y=[team_avg_rh],
-                                    mode='markers',
-                                    name='チーム平均',
-                                    marker=dict(size=18, color='black', symbol='star', line=dict(width=1, color='white')),
-                                    hoverinfo='text',
-                                    hovertext=f"チーム平均<br>高さ: {team_avg_rh:.2f}m<br>左右: {team_display_rs:.2f}m"
-                                ))
-                            
-                            fig_rel_month.update_traces(marker=dict(size=16))
-                            fig_rel_month.add_hline(y=0, line_width=2, line_color="black")
-                            fig_rel_month.add_vline(x=0, line_dash="dash", line_color="gray")
-                            fig_rel_month.update_layout(**common_release_layout)
-                            st.plotly_chart(fig_rel_month, use_container_width=True, key="chart_rel_month_avg")
-                        else:
-                            st.info("選択された条件に一致するリリースデータがありません。")
-                    else:
-                        st.info("💡 月別リリース位置に表示する球種を選択してください。")
+
+                    if not df_unknown_side.empty:
+                        st.markdown("---")
+                        st.markdown("#### ❓ 打席未記録データ")
+                        render_release_section_block(
+                            df_unknown_side, c_rh, c_rs, c_vel, hand, is_right_hand,
+                            symbol_map_dict, category_orders_dict, month_color_map,
+                            team_display_rs, team_avg_rh, key_prefix="sheet_unk"
+                        )
                 else:
-                    st.info("ℹ️ リリース位置データが含まれていないか、有効な数値データが存在しません。")
+                    render_release_section_block(
+                        df_pos_source, c_rh, c_rs, c_vel, hand, is_right_hand,
+                        symbol_map_dict, category_orders_dict, month_color_map,
+                        team_display_rs, team_avg_rh, key_prefix="chart"
+                    )
                     
                 # --- 📐 縦リリース角度（VertRelAngle）分析セクション ---
                 st.divider()
@@ -1236,137 +1463,36 @@ with tab1:
                 st.divider()
                 st.subheader("📏 エクステンション分析（プレートからの距離 ＆ リリース高さ）")
                 
-                if c_ext in df_pos_source.columns and c_rh in df_pos_source.columns and not df_pos_source[[c_ext, c_rh]].dropna().empty:
-                    ext_x_range = [0.0, 2.5]
-                    ext_y_range = [0.0, 2.2]
-                    
-                    ext_col1, ext_col2 = st.columns(2)
-                    
-                    hover_items_ext = ['ID', 'Date', 'Data Type', c_vel, c_ext, c_rh]
-                    if 'Data Source' in df_pos_source.columns:
-                        hover_items_ext.append('Data Source')
-                        
-                    with ext_col1:
-                        st.write("▼ プレート起点のエクステンション × リリース高さ（全投球）")
-                        fig_ext_scatter = px.scatter(
-                            df_pos_source.dropna(subset=[c_ext, c_rh]),
-                            x=c_ext,
-                            y=c_rh,
-                            color='Pitch Type',
-                            symbol='Symbol',
-                            symbol_map=symbol_map_dict,
-                            range_x=ext_x_range,
-                            range_y=ext_y_range,
-                            labels={c_ext: 'エクステンション [m]', c_rh: '高さ [m]'},
-                            color_discrete_map=COLOR_MAP_PITCH,
-                            category_orders=category_orders_dict,
-                            hover_data=hover_items_ext
+                if view_type == "シートBTのみ":
+                    df_rhb_ext = df_pos_source[df_pos_source['BatterSide'] == "対右打者"].copy()
+                    df_lhb_ext = df_pos_source[df_pos_source['BatterSide'] == "対左打者"].copy()
+                    df_unk_ext = df_pos_source[df_pos_source['BatterSide'] == "未記録"].copy()
+
+                    st.markdown("#### 🆚 対右打者")
+                    render_extension_section_block(
+                        df_rhb_ext, c_ext, c_rh, c_vel, is_right_hand,
+                        symbol_map_dict, category_orders_dict, month_color_map, key_prefix="sheet_rhb"
+                    )
+
+                    st.markdown("---")
+                    st.markdown("#### 🆚 対左打者")
+                    render_extension_section_block(
+                        df_lhb_ext, c_ext, c_rh, c_vel, is_right_hand,
+                        symbol_map_dict, category_orders_dict, month_color_map, key_prefix="sheet_lhb"
+                    )
+
+                    if not df_unk_ext.empty:
+                        st.markdown("---")
+                        st.markdown("#### ❓ 打席未記録データ")
+                        render_extension_section_block(
+                            df_unk_ext, c_ext, c_rh, c_vel, is_right_hand,
+                            symbol_map_dict, category_orders_dict, month_color_map, key_prefix="sheet_unk"
                         )
-                        add_extension_url_background(fig_ext_scatter)
-                        
-                        fig_ext_scatter.add_vline(x=0, line_width=2, line_color="black")
-                        fig_ext_scatter.add_hline(y=0, line_width=2, line_color="black")
-                        fig_ext_scatter.update_layout(
-                            plot_bgcolor='white',
-                            height=400,
-                            xaxis=dict(gridcolor='lightgray', dtick=0.5, title='エクステンション [m]'),
-                            yaxis=dict(gridcolor='lightgray', dtick=0.5, range=ext_y_range, title='高さ [m]')
-                        )
-                        st.plotly_chart(fig_ext_scatter, use_container_width=True, key="chart_ext_scatter")
-                        
-                    with ext_col2:
-                        st.write("▼ 球種別平均（エクステンション × リリース高さ）")
-                        ext_avg_stats = df_pos_source.dropna(subset=[c_ext, c_rh]).groupby('Pitch Type').agg({
-                            c_ext: 'mean',
-                            c_rh: 'mean'
-                        }).reset_index()
-                        ext_avg_stats = add_symbol_column(ext_avg_stats, is_right_hand)
-                        ext_avg_symbol_map = {s: s for s in ext_avg_stats['Symbol'].unique()}
-                        
-                        fig_ext_avg = px.scatter(
-                            ext_avg_stats,
-                            x=c_ext,
-                            y=c_rh,
-                            color='Pitch Type',
-                            symbol='Symbol',
-                            symbol_map=ext_avg_symbol_map,
-                            range_x=ext_x_range,
-                            range_y=ext_y_range,
-                            labels={c_ext: 'エクステンション [m]', c_rh: '高さ [m]'},
-                            color_discrete_map=COLOR_MAP_PITCH,
-                            category_orders=category_orders_dict
-                        )
-                        add_extension_url_background(fig_ext_avg)
-                        
-                        fig_ext_avg.update_traces(marker=dict(size=16))
-                        fig_ext_avg.add_vline(x=0, line_width=2, line_color="black")
-                        fig_ext_avg.add_hline(y=0, line_width=2, line_color="black")
-                        fig_ext_avg.update_layout(
-                            plot_bgcolor='white',
-                            height=400,
-                            xaxis=dict(gridcolor='lightgray', dtick=0.5, title='エクステンション [m]'),
-                            yaxis=dict(gridcolor='lightgray', dtick=0.5, range=ext_y_range, title='高さ [m]')
-                        )
-                        st.plotly_chart(fig_ext_avg, use_container_width=True, key="chart_ext_avg")
-                        
-                    # --- 📏 月毎のエクステンション分析グラフ（2種類・統一カラーマップ適用） ---
-                    st.divider()
-                    st.write("▼ 月毎のエクステンション推移グラフ（個別プロット ＆ 平均折れ線）")
-                    
-                    df_ext_trend = df_pos_source.dropna(subset=[c_ext, 'Date']).copy()
-                    df_ext_trend['Month'] = pd.to_datetime(df_ext_trend['Date']).dt.strftime('%Y-%m')
-                    df_ext_trend = df_ext_trend.sort_values('Date').reset_index(drop=True)
-                    df_ext_trend['Pitch_Index'] = df_ext_trend.index + 1
-                    
-                    ext_sub_col1, ext_sub_col2 = st.columns(2)
-                    
-                    with ext_sub_col1:
-                        st.write("▼ 個別投球プロット（全投球の推移）")
-                        fig_ext_all_plot = px.scatter(
-                            df_ext_trend,
-                            x='Pitch_Index',
-                            y=c_ext,
-                            color='Month',
-                            labels={'Pitch_Index': '投球数 (球目)', c_ext: 'エクステンション [m]', 'Month': '月'},
-                            color_discrete_map=month_color_map,
-                            hover_data=['Date', c_vel, 'Pitch Type']
-                        )
-                        fig_ext_all_plot.add_trace(go.Scatter(
-                            x=df_ext_trend['Pitch_Index'],
-                            y=df_ext_trend[c_ext],
-                            mode='lines',
-                            line=dict(color='gray', width=1, dash='dot'),
-                            showlegend=False
-                        ))
-                        fig_ext_all_plot.update_layout(
-                            plot_bgcolor='white',
-                            height=400,
-                            yaxis=dict(gridcolor='lightgray', title='エクステンション [m]'),
-                            xaxis=dict(gridcolor='lightgray', title='投球数 (球目)')
-                        )
-                        st.plotly_chart(fig_ext_all_plot, use_container_width=True, key="chart_ext_all_plot")
-                        
-                    with ext_sub_col2:
-                        st.write("▼ 月毎の平均推移（平均プロットを線で繋いだグラフ）")
-                        ext_month_avg = df_ext_trend.groupby('Month').agg({c_ext: 'mean'}).reset_index()
-                        
-                        fig_ext_line = px.line(
-                            ext_month_avg,
-                            x='Month',
-                            y=c_ext,
-                            markers=True,
-                            labels={'Month': '月', c_ext: '平均エクステンション [m]'},
-                        )
-                        fig_ext_line.update_traces(line=dict(width=3, color='#E60000'), marker=dict(size=10))
-                        fig_ext_line.update_layout(
-                            plot_bgcolor='white',
-                            height=400,
-                            yaxis=dict(gridcolor='lightgray', title='平均エクステンション [m]'),
-                            xaxis=dict(gridcolor='lightgray', title='月')
-                        )
-                        st.plotly_chart(fig_ext_line, use_container_width=True, key="chart_ext_line_avg")
                 else:
-                    st.info("ℹ️ エクステンションデータが存在しません。")
+                    render_extension_section_block(
+                        df_pos_source, c_ext, c_rh, c_vel, is_right_hand,
+                        symbol_map_dict, category_orders_dict, month_color_map, key_prefix="chart"
+                    )
                     
                 # --- ⚾️ 3Dスピンビジュアライザー（Rapsodo回転データ参照） ---
                 st.divider()
