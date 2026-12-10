@@ -71,6 +71,14 @@ REPLACE_PITCH_DICT = {
     'Straight': 'Fastball', 'straight': 'Fastball', 'FB': 'Fastball', 'fb': 'Fastball', 'ストレート': 'Fastball', '四縫線': 'Fastball', '4-Seam': 'Fastball', 'Four-Seam': 'Fastball'
 }
 
+ZONE_LABELS_5 = [
+    "高め(ボール球)",
+    "高め(ストライクゾーン)",
+    "真ん中",
+    "低め(ストライクゾーン)",
+    "低め(ボール球)"
+]
+
 def standardize_pitch_types(df):
     """データフレーム内の球種表記を完全統一する関数"""
     if df.empty:
@@ -110,6 +118,82 @@ def ensure_batter_side_column(df):
     else:
         df['BatterSide'] = df['BatterSide'].apply(normalize_batter_side)
     return df
+
+def assign_5_pitch_height_zones(df, vra_col='VertRelAngle'):
+    """
+    投球高さを以下の5区分に分類する関数:
+    - 高め(ボール球)
+    - 高め(ストライクゾーン)
+    - 真ん中
+    - 低め(ストライクゾーン)
+    - 低め(ボール球)
+    """
+    if df.empty or vra_col not in df.columns:
+        return pd.DataFrame(), "データなし"
+
+    work = df.dropna(subset=[vra_col]).copy()
+    if work.empty:
+        return pd.DataFrame(), "データなし"
+
+    plate_candidates = [
+        'PlateLocHeight', 'PlateHeight', 'Height (plate)', 'Plate Height',
+        'StrikeZoneHeight', 'z_plate', 'PlateZ', '高さ'
+    ]
+    found_plate_col = next((c for c in plate_candidates if c in work.columns), None)
+
+    if found_plate_col is not None:
+        plate_vals = pd.to_numeric(work[found_plate_col], errors='coerce')
+        work['_plate_h'] = plate_vals
+        valid_plate = work.dropna(subset=['_plate_h']).copy()
+        if not valid_plate.empty:
+            med_val = valid_plate['_plate_h'].median()
+            # 単位自動判別（m / ft / cm）
+            if med_val <= 4.0:
+                z_bot, z_top = 0.45, 1.05
+            elif med_val <= 15.0:
+                z_bot, z_top = 1.50, 3.50
+            else:
+                z_bot, z_top = 45.0, 105.0
+
+            z_span = z_top - z_bot
+            low_mid_cut = z_bot + z_span / 3.0
+            mid_high_cut = z_bot + (z_span * 2.0) / 3.0
+
+            def map_plate_zone(h):
+                if h > z_top:
+                    return "高め(ボール球)"
+                elif h > mid_high_cut:
+                    return "高め(ストライクゾーン)"
+                elif h >= low_mid_cut:
+                    return "真ん中"
+                elif h >= z_bot:
+                    return "低め(ストライクゾーン)"
+                else:
+                    return "低め(ボール球)"
+
+            valid_plate['HeightZone'] = valid_plate['_plate_h'].apply(map_plate_zone)
+            return valid_plate, f"ホームベース高さ ({found_plate_col}) 基準"
+
+    # フォールバック：縦リリース角度（VertRelAngle）の五分位数（20%刻み）で5段階分類
+    q80 = work[vra_col].quantile(0.80)
+    q60 = work[vra_col].quantile(0.60)
+    q40 = work[vra_col].quantile(0.40)
+    q20 = work[vra_col].quantile(0.20)
+
+    def map_vra_zone(v):
+        if v > q80:
+            return "高め(ボール球)"
+        elif v > q60:
+            return "高め(ストライクゾーン)"
+        elif v >= q40:
+            return "真ん中"
+        elif v >= q20:
+            return "低め(ストライクゾーン)"
+        else:
+            return "低め(ボール球)"
+
+    work['HeightZone'] = work[vra_col].apply(map_vra_zone)
+    return work, "縦リリース角度 (VertRelAngle) 5分位基準"
 
 def load_data_from_github(file_path):
     if not GITHUB_TOKEN:
@@ -760,6 +844,126 @@ def render_extension_section_block(
             xaxis=dict(gridcolor='lightgray', title='月')
         )
         st.plotly_chart(fig_ext_line, use_container_width=True, key=f"{key_prefix}_ext_line_avg")
+
+
+def render_sheet_5zone_vra_movement_section(
+    df_vra_source, c_vra, c_vb, c_hb, c_vel, is_right_hand, category_orders_dict
+):
+    """シートBT限定：5つの投球高さゾーン別の縦リリース角度と球種変化量を表示する"""
+    st.markdown("---")
+    st.markdown("#### 🎯 シートBT限定：投球高さ5ゾーン別の縦リリース角度 ＆ 球種変化量")
+
+    zoned_df, rule_desc = assign_5_pitch_height_zones(df_vra_source, vra_col=c_vra)
+    if zoned_df.empty:
+        st.info("ℹ️ 投球高さゾーン分類に必要なデータがありません。")
+        return
+
+    st.caption(f"分類基準: {rule_desc}")
+
+    # 1. 全5ゾーン × 球種別のサマリーテーブル
+    summary_rows = []
+    for z_label in ZONE_LABELS_5:
+        z_sub = zoned_df[zoned_df['HeightZone'] == z_label]
+        if z_sub.empty:
+            continue
+        for pt in sort_pitch_types(z_sub['Pitch Type'].dropna().unique().tolist()):
+            pt_sub = z_sub[z_sub['Pitch Type'] == pt]
+            row = {
+                "投球位置": z_label,
+                "球種": pt,
+                "球数": len(pt_sub),
+                "縦リリース角度 (°)": pt_sub[c_vra].mean() if c_vra in pt_sub.columns else np.nan,
+                "縦変化量 VB (cm)": pt_sub[c_vb].mean() if c_vb in pt_sub.columns else np.nan,
+                "横変化量 HB (cm)": pt_sub[c_hb].mean() if c_hb in pt_sub.columns else np.nan,
+                "平均球速 (km/h)": pt_sub[c_vel].mean() if c_vel in pt_sub.columns else np.nan
+            }
+            summary_rows.append(row)
+
+    if summary_rows:
+        summary_5z_df = pd.DataFrame(summary_rows)
+        st.write("▼ 投球位置 × 球種別 平均一覧表")
+        st.dataframe(
+            summary_5z_df.style.format({
+                "縦リリース角度 (°)": "{:.2f}",
+                "縦変化量 VB (cm)": "{:.1f}",
+                "横変化量 HB (cm)": "{:.1f}",
+                "平均球速 (km/h)": "{:.1f}"
+            }),
+            use_container_width=True,
+            hide_index=True
+        )
+
+    # 2. 各ゾーンごとの縦リリース角度＆変化量マップ（HB × VB）表示
+    for z_idx, z_label in enumerate(ZONE_LABELS_5):
+        z_sub = zoned_df[zoned_df['HeightZone'] == z_label].copy()
+        st.markdown(f"**【{z_label}】** （{len(z_sub)}球）")
+        if z_sub.empty:
+            st.info(f"ℹ️ 「{z_label}」に該当する投球データはありません。")
+            continue
+
+        z_col1, z_col2 = st.columns(2)
+
+        with z_col1:
+            z_vra_avg = z_sub.dropna(subset=[c_vra]).groupby('Pitch Type').agg({c_vra: 'mean'}).reset_index()
+            if not z_vra_avg.empty:
+                fig_z_vra = px.bar(
+                    z_vra_avg,
+                    x='Pitch Type',
+                    y=c_vra,
+                    color='Pitch Type',
+                    text_auto='.2f',
+                    title=f"{z_label}：球種別 平均 縦リリース角度 [°]",
+                    labels={'Pitch Type': '球種', c_vra: '平均 縦リリース角度 [°]'},
+                    color_discrete_map=COLOR_MAP_PITCH,
+                    category_orders=category_orders_dict
+                )
+                fig_z_vra.add_hline(y=0, line_dash="dash", line_color="gray")
+                fig_z_vra.update_layout(
+                    plot_bgcolor='white',
+                    height=380,
+                    showlegend=False,
+                    xaxis=dict(gridcolor='lightgray'),
+                    yaxis=dict(gridcolor='lightgray')
+                )
+                st.plotly_chart(fig_z_vra, use_container_width=True, key=f"sheet_5z_vra_{z_idx}")
+
+        with z_col2:
+            if c_hb in z_sub.columns and c_vb in z_sub.columns and not z_sub[[c_hb, c_vb]].dropna().empty:
+                z_mov_avg = z_sub.dropna(subset=[c_hb, c_vb]).groupby('Pitch Type').agg({
+                    c_hb: 'mean',
+                    c_vb: 'mean',
+                    c_vra: 'mean'
+                }).reset_index()
+                z_mov_avg = add_symbol_column(z_mov_avg, is_right_hand)
+                z_sym_map = {s: s for s in z_mov_avg['Symbol'].unique()}
+
+                fig_z_mov = px.scatter(
+                    z_mov_avg,
+                    x=c_hb,
+                    y=c_vb,
+                    color='Pitch Type',
+                    symbol='Symbol',
+                    symbol_map=z_sym_map,
+                    range_x=[-60, 60],
+                    range_y=[-60, 60],
+                    title=f"{z_label}：球種別 平均変化量マップ (HB × VB)",
+                    labels={c_hb: '横変化量 HB [cm]', c_vb: '縦変化量 VB [cm]', 'Pitch Type': '球種'},
+                    color_discrete_map=COLOR_MAP_PITCH,
+                    category_orders=category_orders_dict,
+                    hover_data=['Pitch Type', c_hb, c_vb, c_vra]
+                )
+                fig_z_mov.update_traces(marker=dict(size=15))
+                fig_z_mov.add_hline(y=0, line_dash="dash", line_color="black")
+                fig_z_mov.add_vline(x=0, line_dash="dash", line_color="black")
+                fig_z_mov.update_layout(
+                    plot_bgcolor='white',
+                    height=380,
+                    yaxis=dict(scaleanchor="x", scaleratio=1, gridcolor='lightgray'),
+                    xaxis=dict(gridcolor='lightgray')
+                )
+                st.plotly_chart(fig_z_mov, use_container_width=True, key=f"sheet_5z_mov_{z_idx}")
+            else:
+                st.info("ℹ️ このゾーンの変化量（HB / VB）データがありません。")
 
 
 # --- タブ構造 ---
@@ -1464,6 +1668,12 @@ with tab1:
                             showlegend=False
                         )
                         st.plotly_chart(fig_vra_avg, use_container_width=True, key="chart_vert_rel_angle_avg")
+
+                    # シートBTのみ選択時の投球位置5段階別（縦リリース角度＆変化量）表示
+                    if view_type == "シートBTのみ":
+                        render_sheet_5zone_vra_movement_section(
+                            df_vra_source, c_vra, c_vb, c_hb, c_vel, is_right_hand, category_orders_dict
+                        )
                 else:
                     st.info("ℹ️ 縦リリース角度（VertRelAngle）データが含まれていません。")
                     
