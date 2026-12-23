@@ -11,10 +11,39 @@ import io
 import requests
 import time
 import base64
+import html
 from PIL import Image, ImageOps
 
 # --- 1. ページ設定 ---
-st.set_page_config(layout="wide", page_title="投球解析システム")
+st.set_page_config(layout="wide", page_title="投球解析システム", initial_sidebar_state="collapsed")
+
+# 左メニューを開くボタンを三本線(☰)にする & 全体デザイン
+st.markdown("""
+<style>
+[data-testid="stExpandSidebarButton"] > *,
+[data-testid="stSidebarCollapsedControl"] button > *,
+[data-testid="collapsedControl"] button > * { display: none !important; }
+[data-testid="stExpandSidebarButton"]::after,
+[data-testid="stSidebarCollapsedControl"] button::after,
+[data-testid="collapsedControl"] button::after { content: "☰"; font-size: 26px; line-height: 1; }
+.page-banner { background: linear-gradient(120deg, #0b1f3a 0%, #14457a 60%, #c8102e 140%);
+  color: #fff; padding: 18px 24px; border-radius: 14px; margin-bottom: 16px;
+  font-size: 26px; font-weight: 800; letter-spacing: .04em; }
+.kpi { border-radius: 14px; padding: 16px 18px; color: #fff; box-shadow: 0 4px 14px rgba(0,0,0,.12); }
+.kpi .label { font-size: 13px; opacity: .85; }
+.kpi .value { font-size: 32px; font-weight: 800; line-height: 1.3; }
+.kpi .unit { font-size: 14px; margin-left: 4px; opacity: .85; }
+.tbl-wrap { overflow-x: auto; border-radius: 14px; box-shadow: 0 4px 18px rgba(11,31,58,.15); margin-bottom: 8px; }
+table.stat { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; background: #fff; color: #14213d; }
+table.stat th { background: #0b1f3a; color: #fff; padding: 10px 5px; font-size: 11px; text-align: center; border: none; }
+table.stat td { padding: 9px 5px; text-align: center; border: none; border-bottom: 1px solid #e8ecf3; white-space: nowrap; font-size: 13px; }
+table.stat tr:nth-child(even) td { background: #f6f8fc; }
+table.stat tr:hover td { background: #eaf1ff; }
+.badge { display: inline-block; min-width: 72px; padding: 4px 8px; border-radius: 999px; font-weight: 700; font-size: 13px; }
+.bar { height: 5px; border-radius: 3px; margin-top: 4px; background: #e3e8f0; min-width: 40px; }
+.bar > i { display: block; height: 100%; border-radius: 3px; }
+</style>
+""", unsafe_allow_html=True)
 
 # ==========================================
 # 🔒 簡易パスワード認証システム
@@ -23,6 +52,7 @@ def check_password():
     """パスワードが正しいかチェックし、セッション状態を更新する"""
     if "authenticated" not in st.session_state:
         st.session_state["authenticated"] = False
+        st.session_state["is_admin"] = False
     
     if st.session_state["authenticated"]:
         return True
@@ -34,8 +64,12 @@ def check_password():
         submit_button = st.form_submit_button("ログイン")
         
         if submit_button:
-            if password_input == "1189":
+            user_pw = str(st.secrets.get("USER_PASSWORD", "1189"))
+            admin_pw = str(st.secrets.get("ADMIN_PASSWORD", "11895589"))
+            if password_input in (user_pw, admin_pw):
                 st.session_state["authenticated"] = True
+                st.session_state["is_admin"] = (password_input == admin_pw)
+                st.session_state.pop("nav_page", None)  # ログイン直後は必ずホーム
                 st.rerun()
             else:
                 st.error("❌ パスワードが間違っています。")
@@ -479,6 +513,390 @@ def add_extension_url_background(fig):
     if img_src:
         fig.add_layout_image(dict(source=img_src, xref="x", yref="y", x=-0.12, y=2.05, sizex=2.15, sizey=2.05, xanchor="left", yanchor="top", sizing="stretch", opacity=0.40, layer="below"))
 
+# ==========================================
+# 🎨 グラフ・表デザイン用ヘルパー
+# ==========================================
+def get_pitch_symbol(pt, is_right_hand=True):
+    """全グラフで同じ球種は同じ形になるようにする"""
+    return add_symbol_column(pd.DataFrame({'Pitch Type': [pt]}), is_right_hand)['Symbol'].iloc[0]
+
+def hex_to_rgba(hex_color, alpha):
+    h = hex_color.lstrip('#')
+    return f"rgba({int(h[0:2], 16)},{int(h[2:4], 16)},{int(h[4:6], 16)},{alpha})"
+
+def add_glow_points(fig, x, y, symbol, color, name, size=10, hovertext=None, showlegend=True, text=None):
+    """光彩付きのマーカー(形はそのまま)"""
+    fig.add_trace(go.Scatter(
+        x=x, y=y, mode='markers', legendgroup=name, showlegend=False, hoverinfo='skip',
+        marker=dict(size=size * 2, symbol=symbol, color=color, opacity=0.18)
+    ))
+    fig.add_trace(go.Scatter(
+        x=x, y=y, mode='markers+text' if text is not None else 'markers',
+        name=name, legendgroup=name, showlegend=showlegend,
+        text=text, textposition='top center', textfont=dict(size=12, color='#14213d'),
+        hovertext=hovertext, hoverinfo='text' if hovertext is not None else 'x+y+name',
+        marker=dict(size=size, symbol=symbol, color=color, line=dict(width=1.2, color='#14213d'))
+    ))
+
+def add_movement_backdrop(fig):
+    """変化量マップの背景(4象限の色分け + 同心円)"""
+    quads = [(0, 0, 60, 60, "#ffe3e3"), (-60, 0, 0, 60, "#e3efff"),
+             (-60, -60, 0, 0, "#e6f8ea"), (0, -60, 60, 0, "#fff4d6")]
+    for x0, y0, x1, y1, col in quads:
+        fig.add_shape(type="rect", x0=x0, y0=y0, x1=x1, y1=y1, fillcolor=col, opacity=0.65, line_width=0, layer="below")
+    for r in (15, 30, 45, 60):
+        fig.add_shape(type="circle", x0=-r, y0=-r, x1=r, y1=r, line=dict(color="rgba(20,33,61,.22)", width=1, dash="dot"), layer="below")
+        fig.add_annotation(x=0, y=r - 2.5, text=f"{r}", showarrow=False, font=dict(size=10, color="rgba(20,33,61,.5)"))
+    fig.add_hline(y=0, line_width=1.5, line_color="#14213d")
+    fig.add_vline(x=0, line_width=1.5, line_color="#14213d")
+
+def style_movement_fig(fig):
+    fig.update_layout(
+        height=520, margin=dict(l=10, r=10, t=10, b=10), plot_bgcolor='white',
+        legend=dict(orientation='h', yanchor='top', y=-0.14, xanchor='center', x=0.5, title_text=''),
+        xaxis=dict(range=[-60, 60], dtick=20, showgrid=False, zeroline=False, constrain='domain', title='横変化量 HB [cm]'),
+        yaxis=dict(range=[-60, 60], dtick=20, showgrid=False, zeroline=False, scaleanchor="x", scaleratio=1, constrain='domain', title='縦変化量 VB [cm]')
+    )
+
+def add_sky_backdrop(fig, steps=24):
+    """上から下へ薄くなる青空グラデーション"""
+    for i in range(steps):
+        fig.add_shape(type="rect", xref="paper", yref="paper", x0=0, x1=1,
+                      y0=i / steps, y1=(i + 1) / steps, line_width=0, layer="below",
+                      fillcolor=f"rgba(56,132,224,{0.02 + 0.20 * i / steps:.3f})")
+
+def style_release_fig(fig, x_range, y_range):
+    fig.update_layout(
+        height=500, margin=dict(l=10, r=10, t=10, b=10), plot_bgcolor='white',
+        legend=dict(orientation='h', yanchor='top', y=-0.14, xanchor='center', x=0.5, title_text=''),
+        xaxis=dict(range=x_range, dtick=0.2, gridcolor='rgba(20,33,61,.10)', zeroline=False, constrain='domain', title='左右 [m]'),
+        yaxis=dict(range=y_range, dtick=0.2, gridcolor='rgba(20,33,61,.10)', zeroline=False, scaleanchor="x", scaleratio=1, constrain='domain', title='高さ [m]')
+    )
+    fig.add_vline(x=0, line_dash="dash", line_color="gray")
+
+def add_team_star(fig, x, y):
+    if x is None or y is None:
+        return
+    fig.add_trace(go.Scatter(
+        x=[x], y=[y], mode='markers', name='チーム平均', legendgroup='チーム平均',
+        marker=dict(size=20, color='black', symbol='star', line=dict(width=1.5, color='white')),
+        hoverinfo='text', hovertext=f"チーム平均<br>高さ: {y:.2f}m<br>左右: {x:.2f}m"
+    ))
+
+def build_extension_fig():
+    """投手シルエット付きのエクステンション図の土台"""
+    fig = go.Figure()
+    add_sky_backdrop(fig)
+    fig.add_shape(type="rect", x0=-0.15, x1=2.6, y0=-0.12, y1=0, fillcolor="#b5835a", line_width=0, layer="below")
+    add_extension_url_background(fig)
+    for d in (0.5, 1.0, 1.5, 2.0):
+        fig.add_shape(type="line", x0=d, x1=d, y0=0, y1=2.3, line=dict(color="rgba(20,33,61,.18)", width=1, dash="dot"), layer="below")
+    fig.add_vline(x=0, line_width=3, line_color="#14213d")
+    fig.add_annotation(x=0, y=-0.06, text="⌂ プレート", showarrow=False, xanchor="left", font=dict(size=11, color="white"))
+    fig.update_layout(
+        height=460, margin=dict(l=10, r=10, t=10, b=10), plot_bgcolor='white',
+        legend=dict(orientation='h', yanchor='top', y=-0.16, xanchor='center', x=0.5, title_text=''),
+        xaxis=dict(range=[-0.1, 2.5], dtick=0.5, showgrid=False, zeroline=False, title='エクステンション [m]'),
+        yaxis=dict(range=[-0.12, 2.3], dtick=0.5, showgrid=False, zeroline=False, title='高さ [m]')
+    )
+    return fig
+
+def render_summary_table(stats_df):
+    """平均データサマリーをデザインされた表で表示する"""
+    decimals = {"平均球速": 1, "最高球速": 1, "平均回転数": 0, "回転効率 (%)": 1,
+                "縦変化量 (VB)": 1, "横変化量 (HB)": 1}
+    head = "".join(f"<th>{html.escape('球種' if c == 'Pitch Type' else str(c))}</th>" for c in stats_df.columns)
+    maxima = {c: stats_df[c].max() for c in ("平均球速", "最高球速", "平均回転数") if c in stats_df.columns}
+    body = ""
+    for _, row in stats_df.iterrows():
+        color = get_pitch_color(row['Pitch Type'])
+        text_color = "#14213d" if color.upper() == "#FFD700" else "#fff"
+        cells = ""
+        for col in stats_df.columns:
+            val = row[col]
+            if col == 'Pitch Type':
+                cells += f'<td><span class="badge" style="background:{color};color:{text_color}">{html.escape(str(val))}</span></td>'
+                continue
+            if pd.isna(val):
+                cells += "<td>–</td>"
+                continue
+            shown = f"{val:.{decimals.get(col, 2)}f}"
+            if col in maxima and pd.notna(maxima[col]) and maxima[col] > 0:
+                width = max(0, min(100, val / maxima[col] * 100))
+                cells += f'<td><b>{shown}</b><div class="bar"><i style="width:{width:.0f}%;background:{color}"></i></div></td>'
+            else:
+                cells += f"<td>{shown}</td>"
+        body += f"<tr>{cells}</tr>"
+    st.markdown(f'<div class="tbl-wrap"><table class="stat"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>', unsafe_allow_html=True)
+
+def render_home_page():
+    """チーム平均と各投手の投球割合を表示するホーム画面"""
+    st.markdown('<div class="page-banner">🏠 ホーム ｜ チームデータ</div>', unsafe_allow_html=True)
+    df = st.session_state['pitch_df'].copy()
+    if df.empty or 'Player Name' not in df.columns or 'Pitch Type' not in df.columns:
+        st.info("表示できるデータがまだ登録されていません。")
+        return
+
+    df = standardize_pitch_types(df).dropna(subset=['Player Name'])
+    kato = df['Player Name'].astype(str).str.contains("加藤") & df['Pitch Type'].astype(str).isin(['Slider', 'slider', 'SL', 'sl', 'スライダー'])
+    df.loc[kato, 'Pitch Type'] = 'Sweeper'
+    for c in ['Velocity', 'VB', 'HB', 'RelHeight', 'RelSide', 'Extension']:
+        df[c] = pd.to_numeric(df[c].astype(str).str.replace('%', ''), errors='coerce') if c in df.columns else np.nan
+    if 'Data Source' not in df.columns:
+        df['Data Source'] = "Trackman（トラックマン）"
+    df['Data Source'] = df['Data Source'].fillna("Trackman（トラックマン）")
+    trackman = df[df['Data Source'].astype(str).str.contains("Trackman")].copy()
+    left = trackman['Player Name'].map(PLAYER_HANDS).eq("左")
+    trackman.loc[left, 'HB'] = -trackman.loc[left, 'HB']  # 左投手は右投手換算
+
+    def team_mean(data, col):
+        """投手ごとの平均 → その平均(球数の多い投手に偏らないようにする)"""
+        means = data.dropna(subset=[col]).groupby('Player Name')[col].mean()
+        return float(means.mean()) if not means.empty else np.nan
+
+    release = trackman[~trackman['Player Name'].astype(str).str.contains("ヴァデルナ")].dropna(subset=['RelHeight', 'RelSide']).copy()
+    release['RelSide'] = release['RelSide'].abs()
+    fb_velo = team_mean(df[df['Pitch Type'] == 'Fastball'], 'Velocity')
+    avg_rh, avg_rs = team_mean(release, 'RelHeight'), team_mean(release, 'RelSide')
+    avg_ext = team_mean(trackman, 'Extension')
+
+    cards = [("ストレート平均球速", fb_velo, "km/h", 1, "#c8102e,#f2545b"),
+             ("平均リリース高さ", avg_rh, "m", 2, "#14457a,#2f80d0"),
+             ("平均リリース横位置", avg_rs, "m", 2, "#0f7a5a,#2bb58a"),
+             ("平均エクステンション", avg_ext, "m", 2, "#5b2a86,#9b59d0")]
+    for col, (label, val, unit, digits, grad) in zip(st.columns(4), cards):
+        shown = "–" if pd.isna(val) else f"{val:.{digits}f}"
+        col.markdown(f'<div class="kpi" style="background:linear-gradient(135deg,{grad})"><div class="label">{label}</div><div class="value">{shown}<span class="unit">{unit}</span></div></div>', unsafe_allow_html=True)
+
+    # 球種別のチーム平均
+    def by_pitch(data, col):
+        per_player = data.dropna(subset=[col, 'Pitch Type']).groupby(['Pitch Type', 'Player Name'])[col].mean()
+        return per_player.groupby(level=0).mean()
+
+    pts = sort_pitch_types(df['Pitch Type'].dropna().unique().tolist())
+    table = pd.DataFrame({
+        'Pitch Type': pts,
+        '平均球速': by_pitch(df, 'Velocity').reindex(pts).values,
+        '縦変化量 (VB)': by_pitch(trackman, 'VB').reindex(pts).values,
+        '横変化量 (HB)': by_pitch(trackman, 'HB').reindex(pts).values,
+    })
+    st.subheader("⚾ 球種別チーム平均（球速・変化量）")
+    render_summary_table(table)
+    st.caption("投手ごとの平均をさらに平均した値。変化量・リリース・エクステンションはTrackmanデータで、横変化量は左投手を右投手換算。")
+
+    c1, c2 = st.columns(2)
+    with c1:
+        st.write("▼ チーム平均 球速 [km/h]")
+        velo = table.dropna(subset=['平均球速']).iloc[::-1]
+        fig = go.Figure(go.Bar(
+            x=velo['平均球速'], y=velo['Pitch Type'], orientation='h',
+            marker=dict(color=[get_pitch_color(p) for p in velo['Pitch Type']]),
+            text=[f"{v:.1f}" for v in velo['平均球速']], textposition='outside', cliponaxis=False
+        ))
+        upper = velo['平均球速'].max() if not velo.empty else 150
+        fig.update_layout(height=520, margin=dict(l=10, r=40, t=10, b=10), plot_bgcolor='white',
+                          xaxis=dict(range=[0, upper * 1.12], gridcolor='#e8ecf3'))
+        st.plotly_chart(fig, use_container_width=True, key="home_velo")
+    with c2:
+        st.write("▼ チーム平均 変化量（右投手換算）")
+        fig = go.Figure()
+        add_movement_backdrop(fig)
+        for _, r in table.dropna(subset=['縦変化量 (VB)', '横変化量 (HB)']).iterrows():
+            pt = r['Pitch Type']
+            add_glow_points(fig, [r['横変化量 (HB)']], [r['縦変化量 (VB)']], get_pitch_symbol(pt), get_pitch_color(pt), pt, size=17,
+                            hovertext=[f"{pt}<br>HB {r['横変化量 (HB)']:.1f}cm / VB {r['縦変化量 (VB)']:.1f}cm"])
+        style_movement_fig(fig)
+        st.plotly_chart(fig, use_container_width=True, key="home_movement")
+
+    c3, c4 = st.columns(2)
+    with c3:
+        st.write("▼ チーム平均 リリース位置（右投手換算）")
+        fig = go.Figure()
+        add_sky_backdrop(fig)
+        add_pitcher_url_background(fig, True)
+        per = release.groupby('Player Name')[['RelSide', 'RelHeight']].mean().reset_index()
+        if not per.empty:
+            fig.add_trace(go.Scatter(x=per['RelSide'], y=per['RelHeight'], mode='markers', name='各投手の平均',
+                                     hovertext=per['Player Name'], hoverinfo='text+x+y',
+                                     marker=dict(size=10, color='#2f80d0', opacity=0.65, line=dict(width=1, color='white'))))
+            add_team_star(fig, avg_rs, avg_rh)
+        x_range = [0.0, max(1.2, per['RelSide'].max() + 0.1) if not per.empty else 1.2]
+        y_range = [min(1.0, per['RelHeight'].min() - 0.1), max(2.2, per['RelHeight'].max() + 0.1)] if not per.empty else [1.0, 2.2]
+        style_release_fig(fig, x_range, y_range)
+        st.plotly_chart(fig, use_container_width=True, key="home_release")
+    with c4:
+        st.write("▼ チーム平均 エクステンション")
+        fig = build_extension_fig()
+        per = trackman.dropna(subset=['Extension', 'RelHeight']).groupby('Player Name')[['Extension', 'RelHeight']].mean().reset_index()
+        if not per.empty:
+            fig.add_trace(go.Scatter(x=per['Extension'], y=per['RelHeight'], mode='markers', name='各投手の平均',
+                                     hovertext=per['Player Name'], hoverinfo='text+x+y',
+                                     marker=dict(size=10, color='#2f80d0', opacity=0.65, line=dict(width=1, color='white'))))
+            add_team_star(fig, float(per['Extension'].mean()), float(per['RelHeight'].mean()))
+            fig.data[-1].update(hovertext=f"チーム平均<br>エクステンション: {per['Extension'].mean():.2f}m<br>高さ: {per['RelHeight'].mean():.2f}m")
+        st.plotly_chart(fig, use_container_width=True, key="home_extension")
+
+    # 各投手の投球割合
+    st.divider()
+    st.subheader("🥧 各投手の投球割合（登録されている全データの球数）")
+    pie_df = df.dropna(subset=['Pitch Type'])
+    players = sorted(pie_df['Player Name'].unique())
+    for i in range(0, len(players), 3):
+        for j, (col, name) in enumerate(zip(st.columns(3), players[i:i + 3])):
+            counts = pie_df[pie_df['Player Name'] == name]['Pitch Type'].value_counts()
+            order = sort_pitch_types(counts.index.tolist())
+            fig = go.Figure(go.Pie(
+                labels=order, values=[int(counts[p]) for p in order], hole=0.52, sort=False, direction='clockwise',
+                marker=dict(colors=[get_pitch_color(p) for p in order], line=dict(color='white', width=3)),
+                textinfo='percent', textposition='inside',
+                hovertemplate="%{label}<br>%{value}球 (%{percent})<extra></extra>"
+            ))
+            fig.update_layout(
+                title=dict(text=f"<b>{name}</b>", x=0.5, xanchor='center'),
+                height=360, margin=dict(l=10, r=10, t=50, b=10),
+                annotations=[dict(text=f"<b>{int(counts.sum())}</b><br>球", x=0.5, y=0.5, showarrow=False, font=dict(size=20))],
+                legend=dict(orientation='h', y=-0.05, x=0.5, xanchor='center')
+            )
+            col.plotly_chart(fig, use_container_width=True, key=f"home_pie_{i + j}")
+
+def render_spin_image(valid_df, c_dir, c_rev, c_eff, is_right_hand):
+    """平均回転数・回転軸・回転効率から回転イメージを描画する"""
+    available_types = sort_pitch_types(valid_df['Pitch Type'].dropna().unique().tolist())
+    sel_type = st.selectbox("球種を選択して回転を確認:", available_types, key="pitch_viz_select")
+    subset = valid_df[valid_df['Pitch Type'] == sel_type]
+
+    # 回転軸(時計表記)は円周上の平均をとる(11:50と0:10の平均が6:00にならないように)
+    degs = [time_to_degrees(v) for v in subset[c_dir] if re.match(r"\d+:\d+", str(v))]
+    if not degs:
+        st.info("ℹ️ この球種の回転軸データ（時:分の形式）がありません。")
+        return
+    rads = np.deg2rad(degs)
+    tilt_deg = float(np.rad2deg(np.arctan2(np.sin(rads).mean(), np.cos(rads).mean())) % 360)
+    minutes = int(round(tilt_deg * 2)) % 720
+    tilt_str = f"{(minutes // 60) or 12}:{minutes % 60:02d}"
+
+    avg_rpm = float(subset[c_rev].mean())
+    avg_eff = float(subset[c_eff].mean()) if c_eff in subset.columns else np.nan
+    eff_known = not np.isnan(avg_eff)
+    eff = float(np.clip(avg_eff if eff_known else 100.0, 0, 100)) / 100.0
+
+    cards = [("平均回転数", f"{avg_rpm:.0f}", "rpm"), ("平均回転軸", tilt_str, ""),
+             ("平均回転効率", f"{eff * 100:.1f}" if eff_known else "–", "%"), ("対象球数", f"{len(subset)}", "球")]
+    color = get_pitch_color(sel_type)
+    for col, (label, val, unit) in zip(st.columns(4), cards):
+        col.markdown(f'<div class="kpi" style="background:#0b1f3a;border-bottom:5px solid {color}"><div class="label">{label}</div><div class="value">{val}<span class="unit">{unit}</span></div></div>', unsafe_allow_html=True)
+    if not eff_known:
+        st.caption("回転効率のデータがないため、100%として描いています。")
+
+    # 投手目線の座標系: x=右, y=上, z=手前(投手側)。ボールは -z 方向へ進む
+    theta = np.deg2rad(tilt_deg)
+    gyro = np.sqrt(max(0.0, 1 - eff ** 2))
+    axis = [float(eff * np.cos(theta)), float(-eff * np.sin(theta)), float(-gyro if is_right_hand else gyro)]
+
+    page = """
+<div style="font-family:sans-serif;background:radial-gradient(circle at 50% 40%,#1d3d6b,#081426);border-radius:16px;padding:12px;text-align:center;color:#fff">
+  <div id="btns"></div>
+  <canvas id="cv" style="width:100%;max-width:560px;aspect-ratio:1/1"></canvas>
+  <div style="font-size:12px;opacity:.8">投手目線 ｜ <span style="color:#ffd166">黄：回転軸</span> ｜ <span style="color:#5ee6ff">水色：回転軸(時計表記)の向き</span></div>
+</div>
+<script>
+(function(){
+  var AXIS = __AXIS__, RPM = __RPM__, TILT = __TILT__;
+  var cv = document.getElementById('cv'), g = cv.getContext('2d'), S = 1120;
+  cv.width = S; cv.height = S;
+  var C = S/2, R = S*0.30, slow = 1/40, angle = 0, last = null;
+  [['超スロー (1/150)', 1/150], ['スロー (1/40)', 1/40], ['実速', 1], ['停止', 0]].forEach(function(o){
+    var b = document.createElement('button');
+    b.textContent = o[0];
+    b.style.cssText = 'margin:4px;padding:6px 14px;border-radius:20px;border:1px solid #fff;cursor:pointer;background:' + (o[1]===slow?'#fff':'transparent') + ';color:' + (o[1]===slow?'#081426':'#fff');
+    b.onclick = function(){
+      slow = o[1];
+      Array.prototype.forEach.call(b.parentNode.children, function(x){ x.style.background='transparent'; x.style.color='#fff'; });
+      b.style.background='#fff'; b.style.color='#081426';
+    };
+    document.getElementById('btns').appendChild(b);
+  });
+
+  function norm(v){ var n = Math.hypot(v[0],v[1],v[2]) || 1; return [v[0]/n, v[1]/n, v[2]/n]; }
+  function cross(a,b){ return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]; }
+  function seam(t){ var a=0.6, b=0.4, k=2*Math.sqrt(a*b);
+    return [a*Math.cos(t)+b*Math.cos(3*t), k*Math.sin(2*t), a*Math.sin(t)-b*Math.sin(3*t)]; }
+
+  var line = [], stitches = [], i, N = 108;
+  for(i=0;i<=360;i++) line.push(seam(i/360*2*Math.PI));
+  for(i=0;i<N;i++){
+    var t = i/N*2*Math.PI, p = seam(t), q = seam(t+0.001);
+    var T = norm([q[0]-p[0], q[1]-p[1], q[2]-p[2]]), B = norm(cross(p,T));
+    [1,-1].forEach(function(s){
+      stitches.push([ norm([p[0]-T[0]*0.015+B[0]*0.018*s, p[1]-T[1]*0.015+B[1]*0.018*s, p[2]-T[2]*0.015+B[2]*0.018*s]),
+                      norm([p[0]+T[0]*0.040+B[0]*0.085*s, p[1]+T[1]*0.040+B[1]*0.085*s, p[2]+T[2]*0.040+B[2]*0.085*s]) ]);
+    });
+  }
+  var k = norm(AXIS);
+  function rot(p, a){
+    var c = Math.cos(a), s = Math.sin(a), d = (k[0]*p[0]+k[1]*p[1]+k[2]*p[2])*(1-c), x = cross(k,p);
+    return [p[0]*c + x[0]*s + k[0]*d, p[1]*c + x[1]*s + k[1]*d, p[2]*c + x[2]*s + k[2]*d];
+  }
+  function XY(p, r){ return [C + p[0]*r, C - p[1]*r]; }
+  function seg(a, b, color, w){ g.strokeStyle=color; g.lineWidth=w; g.lineCap='round';
+    g.beginPath(); g.moveTo(a[0],a[1]); g.lineTo(b[0],b[1]); g.stroke(); }
+  function axisHalf(sign){
+    var end = XY([k[0]*sign, k[1]*sign, k[2]*sign], R*1.45);
+    seg([C,C], end, '#ffd166', 10);
+    g.fillStyle='#ffd166'; g.beginPath(); g.arc(end[0], end[1], 14, 0, 7); g.fill();
+  }
+  function clock(){
+    g.fillStyle='rgba(255,255,255,.55)'; g.font='30px sans-serif'; g.textAlign='center'; g.textBaseline='middle';
+    for(var h=1; h<=12; h++){ var a=h*Math.PI/6; g.fillText(h, C+Math.sin(a)*R*1.62, C-Math.cos(a)*R*1.62); }
+    var a2 = TILT*Math.PI/180, d=[Math.sin(a2), Math.cos(a2), 0];
+    var from = XY(d, R*1.08), to = XY(d, R*1.42);
+    seg(from, to, '#5ee6ff', 14);
+    seg(to, XY([Math.sin(a2+0.07), Math.cos(a2+0.07), 0], R*1.30), '#5ee6ff', 14);
+    seg(to, XY([Math.sin(a2-0.07), Math.cos(a2-0.07), 0], R*1.30), '#5ee6ff', 14);
+  }
+  function draw(){
+    g.clearRect(0,0,S,S);
+    clock();
+    var front = k[2] >= 0 ? 1 : -1;
+    axisHalf(-front);
+    var gr = g.createRadialGradient(C-R*0.35, C-R*0.4, R*0.1, C, C, R);
+    gr.addColorStop(0,'#ffffff'); gr.addColorStop(0.7,'#ece7dc'); gr.addColorStop(1,'#b9b2a3');
+    g.fillStyle=gr; g.beginPath(); g.arc(C,C,R,0,7); g.fill();
+    var i, a, b;
+    for(i=1;i<line.length;i++){ a=rot(line[i-1],angle); b=rot(line[i],angle);
+      if(a[2]>0 && b[2]>0) seg(XY(a,R), XY(b,R), '#c9bfae', 4); }
+    for(i=0;i<stitches.length;i++){ a=rot(stitches[i][0],angle); b=rot(stitches[i][1],angle);
+      if(a[2]>0 && b[2]>0) seg(XY(a,R), XY(b,R), '#c8102e', 9); }
+    axisHalf(front);
+  }
+  function tick(ts){
+    if(last !== null) angle = (angle + (RPM/60)*2*Math.PI * slow * Math.min(ts-last, 50)/1000) % (2*Math.PI);
+    last = ts; draw(); requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+})();
+</script>
+"""
+    page = page.replace("__AXIS__", json.dumps(axis)).replace("__RPM__", json.dumps(avg_rpm)).replace("__TILT__", json.dumps(tilt_deg))
+    st.components.v1.html(page, height=660)
+
+
+def add_month_points(fig, df_month, cx, cy, month_color_map, is_right_hand, xname, yname, unit, digits):
+    """月(色) × 球種(形)の平均点。形は全投球・平均プロットとそろえる"""
+    stats = df_month.groupby(['Month', 'Pitch Type']).agg({cx: 'mean', cy: 'mean'}).reset_index()
+    for _, r in stats.iterrows():
+        pt, month = r['Pitch Type'], r['Month']
+        add_glow_points(fig, [r[cx]], [r[cy]], get_pitch_symbol(pt, is_right_hand),
+                        month_color_map.get(month, '#808080'), f"{month} {pt}", size=13, showlegend=False,
+                        hovertext=[f"{month} {pt}<br>{xname}: {r[cx]:.{digits}f}{unit}<br>{yname}: {r[cy]:.{digits}f}{unit}"])
+    # 凡例は「月の色」と「球種の形」に分けて表示
+    for month in sorted(stats['Month'].unique()):
+        fig.add_trace(go.Scatter(x=[None], y=[None], mode='markers', name=month, legendgroup=month,
+                                 marker=dict(size=12, color=month_color_map.get(month, '#808080'))))
+    for pt in sort_pitch_types(stats['Pitch Type'].tolist()):
+        fig.add_trace(go.Scatter(x=[None], y=[None], mode='markers', name=str(pt), legendgroup=str(pt),
+                                 marker=dict(size=12, symbol=get_pitch_symbol(pt, is_right_hand), color='#8a94a6')))
+
 def render_release_section_block(
     df_sub, c_rh, c_rs, c_vel, hand, is_right_hand,
     symbol_map_dict, category_orders_dict, month_color_map,
@@ -489,15 +907,16 @@ def render_release_section_block(
         st.info("ℹ️ この条件に該当するリリース位置データがありません。")
         return
 
-    rel_col1, rel_col2, rel_col3 = st.columns(3)
-
     hover_items_rel = ['ID', 'Date', 'Data Type', c_vel, c_rh, c_rs]
     if 'Data Source' in df_sub.columns:
         hover_items_rel.append('Data Source')
     if 'BatterSide' in df_sub.columns:
         hover_items_rel.append('BatterSide')
 
-    valid_rel_df = df_sub.dropna(subset=[c_rh, c_rs])
+    valid_rel_df = df_sub.dropna(subset=[c_rh, c_rs, 'Pitch Type'])
+    if valid_rel_df.empty:
+        st.info("ℹ️ この条件に該当するリリース位置データがありません。")
+        return
     if not valid_rel_df.empty:
         min_x, max_x = valid_rel_df[c_rs].min(), valid_rel_df[c_rs].max()
         min_y, max_y = valid_rel_df[c_rh].min(), valid_rel_df[c_rh].max()
@@ -510,196 +929,85 @@ def render_release_section_block(
         x_range = [0.0, 1.2] if is_right_hand else [-1.2, 0.0]
         y_range = [1.0, 2.2]
 
-    common_release_layout = dict(
-        plot_bgcolor='white',
-        height=400,
-        margin=dict(l=40, r=60, t=30, b=30),
-        yaxis=dict(scaleanchor="x", scaleratio=1, gridcolor='lightgray', dtick=0.1, range=y_range, title='高さ [m]'),
-        xaxis=dict(gridcolor='lightgray', dtick=0.2, range=x_range, title='左右 [m]')
-    )
+    def new_release_fig():
+        fig = go.Figure()
+        add_sky_backdrop(fig)
+        add_pitcher_url_background(fig, is_right_hand)
+        return fig
 
-    sub_symbols = {s: s for s in valid_rel_df['Symbol'].unique()} if 'Symbol' in valid_rel_df.columns else symbol_map_dict
+    ordered_pts = sort_pitch_types(valid_rel_df['Pitch Type'].unique().tolist())
+    grouped_pt = {pt: grp for pt, grp in valid_rel_df.groupby('Pitch Type')}
 
-    with rel_col1:
+    row1_col1, row1_col2 = st.columns(2)
+
+    with row1_col1:
         st.write("▼ 全投球リリース位置")
-        fig_rel_all = px.scatter(
-            valid_rel_df,
-            x=c_rs,
-            y=c_rh,
-            color='Pitch Type',
-            symbol='Symbol',
-            symbol_map=sub_symbols,
-            labels={c_rs: '左右 [m]', c_rh: '高さ [m]'},
-            color_discrete_map=COLOR_MAP_PITCH,
-            category_orders=category_orders_dict,
-            hover_data=hover_items_rel
-        )
-        add_pitcher_url_background(fig_rel_all, is_right_hand)
-
-        if team_display_rs is not None and team_avg_rh is not None:
-            fig_rel_all.add_trace(go.Scatter(
-                x=[team_display_rs],
-                y=[team_avg_rh],
-                mode='markers',
-                name='チーム平均',
-                marker=dict(size=18, color='black', symbol='star', line=dict(width=1, color='white')),
-                hoverinfo='text',
-                hovertext=f"チーム平均<br>高さ: {team_avg_rh:.2f}m<br>左右: {team_display_rs:.2f}m"
-            ))
-
-        fig_rel_all.add_hline(y=0, line_width=2, line_color="black")
-        fig_rel_all.add_vline(x=0, line_dash="dash", line_color="gray")
-        fig_rel_all.update_layout(**common_release_layout)
+        fig_rel_all = new_release_fig()
+        for pt in ordered_pts:
+            grp = grouped_pt[pt]
+            hover = ["<br>".join([str(pt)] + [f"{c}: {row[c]}" for c in hover_items_rel if c in grp.columns]) for _, row in grp.iterrows()]
+            add_glow_points(fig_rel_all, grp[c_rs], grp[c_rh], get_pitch_symbol(pt, is_right_hand), get_pitch_color(pt), pt, size=9, hovertext=hover)
+        add_team_star(fig_rel_all, team_display_rs, team_avg_rh)
+        style_release_fig(fig_rel_all, x_range, y_range)
         st.plotly_chart(fig_rel_all, use_container_width=True, key=f"{key_prefix}_rel_all")
 
-    with rel_col2:
+    with row1_col2:
         st.write("▼ 球種別平均リリース位置")
-        rel_stats = valid_rel_df.groupby('Pitch Type').agg({c_rs: 'mean', c_rh: 'mean'}).reset_index()
-        rel_stats = add_symbol_column(rel_stats, is_right_hand)
-        rel_stats_symbol_map = {s: s for s in rel_stats['Symbol'].unique()}
-
-        fig_rel_avg = px.scatter(
-            rel_stats,
-            x=c_rs,
-            y=c_rh,
-            color='Pitch Type',
-            symbol='Symbol',
-            symbol_map=rel_stats_symbol_map,
-            labels={c_rs: '左右 [m]', c_rh: '高さ [m]'},
-            color_discrete_map=COLOR_MAP_PITCH,
-            category_orders=category_orders_dict
-        )
-        add_pitcher_url_background(fig_rel_avg, is_right_hand)
-
-        if team_display_rs is not None and team_avg_rh is not None:
-            fig_rel_avg.add_trace(go.Scatter(
-                x=[team_display_rs],
-                y=[team_avg_rh],
-                mode='markers',
-                name='チーム平均',
-                marker=dict(size=18, color='black', symbol='star', line=dict(width=1, color='white')),
-                hoverinfo='text',
-                hovertext=f"チーム平均<br>高さ: {team_avg_rh:.2f}m<br>左右: {team_display_rs:.2f}m"
-            ))
-
-        fig_rel_avg.update_traces(marker=dict(size=15))
-        fig_rel_avg.add_hline(y=0, line_width=2, line_color="black")
-        fig_rel_avg.add_vline(x=0, line_dash="dash", line_color="gray")
-        fig_rel_avg.update_layout(**common_release_layout)
+        fig_rel_avg = new_release_fig()
+        for pt in ordered_pts:
+            mx, my = float(grouped_pt[pt][c_rs].mean()), float(grouped_pt[pt][c_rh].mean())
+            add_glow_points(fig_rel_avg, [mx], [my], get_pitch_symbol(pt, is_right_hand), get_pitch_color(pt), pt, size=17,
+                            hovertext=[f"{pt}<br>高さ: {my:.2f}m<br>左右: {mx:.2f}m"])
+        add_team_star(fig_rel_avg, team_display_rs, team_avg_rh)
+        style_release_fig(fig_rel_avg, x_range, y_range)
         st.plotly_chart(fig_rel_avg, use_container_width=True, key=f"{key_prefix}_rel_avg")
 
-    with rel_col3:
-        st.write("▼ 球種別リリース範囲（日内ばらつきの平均）")
-        fig_rel_range = go.Figure()
-
-        add_pitcher_url_background(fig_rel_range, is_right_hand)
-        valid_rel_pt_df = valid_rel_df.dropna(subset=['Pitch Type'])
-        shapes_list = []
-
-        grouped_pt = {pt: grp for pt, grp in valid_rel_pt_df.groupby('Pitch Type')}
-        ordered_pts = sort_pitch_types(list(grouped_pt.keys()))
-
-        for pt in ordered_pts:
-            group = grouped_pt[pt]
-            if len(group) >= 1:
-                mean_x = float(group[c_rs].mean())
-                mean_y = float(group[c_rh].mean())
-
-                if 'Date' in group.columns and not group['Date'].dropna().empty:
-                    daily_spreads = group.groupby('Date').agg(
-                        w_cm=(c_rs, lambda s: (s.max() - s.min()) * 100),
-                        h_cm=(c_rh, lambda s: (s.max() - s.min()) * 100)
-                    )
-                    avg_w_cm = float(daily_spreads['w_cm'].mean()) if not daily_spreads.empty else 0.0
-                    avg_h_cm = float(daily_spreads['h_cm'].mean()) if not daily_spreads.empty else 0.0
-                else:
-                    avg_w_cm = float((group[c_rs].max() - group[c_rs].min()) * 100)
-                    avg_h_cm = float((group[c_rh].max() - group[c_rh].min()) * 100)
-
-                std_x = group[c_rs].std() if len(group) > 1 else 0.03
-                std_y = group[c_rh].std() if len(group) > 1 else 0.03
-
-                rx = float(max(std_x * 1.8, 0.035) if not np.isnan(std_x) else 0.035)
-                ry = float(max(std_y * 1.8, 0.035) if not np.isnan(std_y) else 0.035)
-
-                color = get_pitch_color(pt)
-
-                shapes_list.append(dict(
-                    type="circle",
-                    xref="x", yref="y",
-                    x0=mean_x - rx, y0=mean_y - ry,
-                    x1=mean_x + rx, y1=mean_y + ry,
-                    fillcolor=color,
-                    opacity=0.35,
-                    line=dict(color=color, width=2)
-                ))
-
-                legend_label = f"<b>{pt}</b><br>日内平均左右幅: {avg_w_cm:.1f}cm<br>日内平均高さ幅: {avg_h_cm:.1f}cm"
-
-                fig_rel_range.add_trace(go.Scatter(
-                    x=[None], y=[None],
-                    mode='markers',
-                    name=legend_label,
-                    marker=dict(size=12, color=color)
-                ))
-
-        fig_rel_range.add_hline(y=0, line_width=2, line_color="black")
-        fig_rel_range.add_vline(x=0, line_dash="dash", line_color="gray")
-
-        layout_args_range = common_release_layout.copy()
-        layout_args_range['shapes'] = shapes_list
-        fig_rel_range.update_layout(**layout_args_range)
-        st.plotly_chart(fig_rel_range, use_container_width=True, key=f"{key_prefix}_rel_range")
-
-    # --- 📍 月毎の平均リリース位置グラフ（球種選択可能・統一カラーマップ適用・文字なし仕様） ---
-    st.write("▼ 月毎の平均リリース位置（投手目線 / 球種選択可能）")
-    all_pts_sub = sort_pitch_types(df_sub['Pitch Type'].dropna().unique().tolist())
-
+    # 月別グラフの球種選択(2段目の上にまとめて置き、左右の図の高さをそろえる)
     selected_month_rel_pts = st.multiselect(
-        "月別リリース位置グラフに表示する球種を選択してください（複数選択可）",
-        options=all_pts_sub,
-        default=all_pts_sub,
+        "月別リリース位置（右下の図）に表示する球種を選択してください（複数選択可）",
+        options=ordered_pts,
+        default=ordered_pts,
         key=f"{key_prefix}_month_rel_pitch_selector"
     )
 
-    if selected_month_rel_pts:
-        df_rel_month = df_sub[df_sub['Pitch Type'].isin(selected_month_rel_pts)].dropna(subset=[c_rh, c_rs, 'Date']).copy()
+    row2_col1, row2_col2 = st.columns(2)
+
+    with row2_col1:
+        st.write("▼ 球種別リリース範囲（日内ばらつきの平均）")
+        fig_rel_range = new_release_fig()
+        for pt in ordered_pts:
+            group = grouped_pt[pt]
+            mean_x, mean_y = float(group[c_rs].mean()), float(group[c_rh].mean())
+            daily = group.groupby('Date').agg(
+                w_cm=(c_rs, lambda s: (s.max() - s.min()) * 100),
+                h_cm=(c_rh, lambda s: (s.max() - s.min()) * 100)
+            )
+            avg_w_cm = float(daily['w_cm'].mean()) if not daily.empty else 0.0
+            avg_h_cm = float(daily['h_cm'].mean()) if not daily.empty else 0.0
+            std_x = group[c_rs].std() if len(group) > 1 else 0.03
+            std_y = group[c_rh].std() if len(group) > 1 else 0.03
+            rx = float(max(std_x * 1.8, 0.035) if not np.isnan(std_x) else 0.035)
+            ry = float(max(std_y * 1.8, 0.035) if not np.isnan(std_y) else 0.035)
+            color = get_pitch_color(pt)
+            fig_rel_range.add_shape(type="circle", x0=mean_x - rx, y0=mean_y - ry, x1=mean_x + rx, y1=mean_y + ry,
+                                    fillcolor=color, opacity=0.28, line=dict(color=color, width=3))
+            label = f"<b>{pt}</b> 左右{avg_w_cm:.1f}cm / 高さ{avg_h_cm:.1f}cm"
+            add_glow_points(fig_rel_range, [mean_x], [mean_y], get_pitch_symbol(pt, is_right_hand), color, label, size=11)
+        style_release_fig(fig_rel_range, x_range, y_range)
+        st.plotly_chart(fig_rel_range, use_container_width=True, key=f"{key_prefix}_rel_range")
+
+    with row2_col2:
+        st.write("▼ 月毎の平均リリース位置（色＝月 / 形＝球種）")
+        df_rel_month = valid_rel_df[valid_rel_df['Pitch Type'].isin(selected_month_rel_pts)].dropna(subset=['Date']).copy()
         if not df_rel_month.empty:
             df_rel_month['Month'] = pd.to_datetime(df_rel_month['Date']).dt.strftime('%Y-%m')
-            rel_month_avg = df_rel_month.groupby(['Month', 'Pitch Type']).agg({c_rs: 'mean', c_rh: 'mean'}).reset_index()
-
-            fig_rel_month = px.scatter(
-                rel_month_avg,
-                x=c_rs,
-                y=c_rh,
-                color='Month',
-                symbol='Pitch Type',
-                labels={c_rs: '左右 [m]', c_rh: '高さ [m]', 'Month': '月', 'Pitch Type': '球種'},
-                color_discrete_map=month_color_map,
-                hover_data=['Month', 'Pitch Type']
-            )
-            add_pitcher_url_background(fig_rel_month, is_right_hand)
-
-            if team_display_rs is not None and team_avg_rh is not None:
-                fig_rel_month.add_trace(go.Scatter(
-                    x=[team_display_rs],
-                    y=[team_avg_rh],
-                    mode='markers',
-                    name='チーム平均',
-                    marker=dict(size=18, color='black', symbol='star', line=dict(width=1, color='white')),
-                    hoverinfo='text',
-                    hovertext=f"チーム平均<br>高さ: {team_avg_rh:.2f}m<br>左右: {team_display_rs:.2f}m"
-                ))
-
-            fig_rel_month.update_traces(marker=dict(size=16))
-            fig_rel_month.add_hline(y=0, line_width=2, line_color="black")
-            fig_rel_month.add_vline(x=0, line_dash="dash", line_color="gray")
-            fig_rel_month.update_layout(**common_release_layout)
+            fig_rel_month = new_release_fig()
+            add_month_points(fig_rel_month, df_rel_month, c_rs, c_rh, month_color_map, is_right_hand, "左右", "高さ", "m", 2)
+            add_team_star(fig_rel_month, team_display_rs, team_avg_rh)
+            style_release_fig(fig_rel_month, x_range, y_range)
             st.plotly_chart(fig_rel_month, use_container_width=True, key=f"{key_prefix}_rel_month_avg")
         else:
-            st.info("選択された条件に一致するリリースデータがありません。")
-    else:
-        st.info("💡 月別リリース位置に表示する球種を選択してください。")
+            st.info("💡 表示する球種を選択してください。")
 
 
 def render_extension_section_block(
@@ -711,9 +1019,6 @@ def render_extension_section_block(
         st.info("ℹ️ この条件に該当するエクステンションデータがありません。")
         return
 
-    ext_x_range = [0.0, 2.5]
-    ext_y_range = [0.0, 2.2]
-
     ext_col1, ext_col2 = st.columns(2)
 
     hover_items_ext = ['ID', 'Date', 'Data Type', c_vel, c_ext, c_rh]
@@ -722,128 +1027,75 @@ def render_extension_section_block(
     if 'BatterSide' in df_sub.columns:
         hover_items_ext.append('BatterSide')
 
-    valid_ext_df = df_sub.dropna(subset=[c_ext, c_rh])
-    sub_symbols = {s: s for s in valid_ext_df['Symbol'].unique()} if 'Symbol' in valid_ext_df.columns else symbol_map_dict
+    valid_ext_df = df_sub.dropna(subset=[c_ext, c_rh, 'Pitch Type'])
+    ordered_pts = sort_pitch_types(valid_ext_df['Pitch Type'].unique().tolist())
 
     with ext_col1:
         st.write("▼ プレート起点のエクステンション × リリース高さ（全投球）")
-        fig_ext_scatter = px.scatter(
-            valid_ext_df,
-            x=c_ext,
-            y=c_rh,
-            color='Pitch Type',
-            symbol='Symbol',
-            symbol_map=sub_symbols,
-            range_x=ext_x_range,
-            range_y=ext_y_range,
-            labels={c_ext: 'エクステンション [m]', c_rh: '高さ [m]'},
-            color_discrete_map=COLOR_MAP_PITCH,
-            category_orders=category_orders_dict,
-            hover_data=hover_items_ext
-        )
-        add_extension_url_background(fig_ext_scatter)
-
-        fig_ext_scatter.add_vline(x=0, line_width=2, line_color="black")
-        fig_ext_scatter.add_hline(y=0, line_width=2, line_color="black")
-        fig_ext_scatter.update_layout(
-            plot_bgcolor='white',
-            height=400,
-            xaxis=dict(gridcolor='lightgray', dtick=0.5, title='エクステンション [m]'),
-            yaxis=dict(gridcolor='lightgray', dtick=0.5, range=ext_y_range, title='高さ [m]')
-        )
+        fig_ext_scatter = build_extension_fig()
+        for pt in ordered_pts:
+            grp = valid_ext_df[valid_ext_df['Pitch Type'] == pt]
+            hover = ["<br>".join([str(pt)] + [f"{c}: {row[c]}" for c in hover_items_ext if c in grp.columns]) for _, row in grp.iterrows()]
+            add_glow_points(fig_ext_scatter, grp[c_ext], grp[c_rh], get_pitch_symbol(pt, is_right_hand), get_pitch_color(pt), pt, size=9, hovertext=hover)
         st.plotly_chart(fig_ext_scatter, use_container_width=True, key=f"{key_prefix}_ext_scatter")
 
     with ext_col2:
         st.write("▼ 球種別平均（エクステンション × リリース高さ）")
-        ext_avg_stats = valid_ext_df.groupby('Pitch Type').agg({
-            c_ext: 'mean',
-            c_rh: 'mean'
-        }).reset_index()
-        ext_avg_stats = add_symbol_column(ext_avg_stats, is_right_hand)
-        ext_avg_symbol_map = {s: s for s in ext_avg_stats['Symbol'].unique()}
-
-        fig_ext_avg = px.scatter(
-            ext_avg_stats,
-            x=c_ext,
-            y=c_rh,
-            color='Pitch Type',
-            symbol='Symbol',
-            symbol_map=ext_avg_symbol_map,
-            range_x=ext_x_range,
-            range_y=ext_y_range,
-            labels={c_ext: 'エクステンション [m]', c_rh: '高さ [m]'},
-            color_discrete_map=COLOR_MAP_PITCH,
-            category_orders=category_orders_dict
-        )
-        add_extension_url_background(fig_ext_avg)
-
-        fig_ext_avg.update_traces(marker=dict(size=16))
-        fig_ext_avg.add_vline(x=0, line_width=2, line_color="black")
-        fig_ext_avg.add_hline(y=0, line_width=2, line_color="black")
-        fig_ext_avg.update_layout(
-            plot_bgcolor='white',
-            height=400,
-            xaxis=dict(gridcolor='lightgray', dtick=0.5, title='エクステンション [m]'),
-            yaxis=dict(gridcolor='lightgray', dtick=0.5, range=ext_y_range, title='高さ [m]')
-        )
+        fig_ext_avg = build_extension_fig()
+        for pt in ordered_pts:
+            grp = valid_ext_df[valid_ext_df['Pitch Type'] == pt]
+            mx, my = float(grp[c_ext].mean()), float(grp[c_rh].mean())
+            color = get_pitch_color(pt)
+            fig_ext_avg.add_shape(type="line", x0=mx, x1=mx, y0=0, y1=my, line=dict(color=color, width=2, dash="dot"))
+            add_glow_points(fig_ext_avg, [mx], [my], get_pitch_symbol(pt, is_right_hand), color, f"{pt} {mx:.2f}m", size=16,
+                            hovertext=[f"{pt}<br>エクステンション: {mx:.2f}m<br>高さ: {my:.2f}m"])
         st.plotly_chart(fig_ext_avg, use_container_width=True, key=f"{key_prefix}_ext_avg")
 
-    # --- 📏 月毎のエクステンション分析グラフ（2種類・統一カラーマップ適用） ---
+    # --- 📏 月毎のエクステンション分析グラフ ---
     st.divider()
-    st.write("▼ 月毎のエクステンション推移グラフ（個別プロット ＆ 平均折れ線）")
+    st.write("▼ エクステンション推移（全投球の推移 ＆ 月別平均）")
 
-    df_ext_trend = df_sub.dropna(subset=[c_ext, 'Date']).copy()
+    df_ext_trend = df_sub.dropna(subset=[c_ext, 'Date', 'Pitch Type']).copy()
     df_ext_trend['Month'] = pd.to_datetime(df_ext_trend['Date']).dt.strftime('%Y-%m')
-    df_ext_trend = df_ext_trend.sort_values('Date').reset_index(drop=True)
+    df_ext_trend = df_ext_trend.sort_values('Date', kind='stable').reset_index(drop=True)
     df_ext_trend['Pitch_Index'] = df_ext_trend.index + 1
+
+    trend_pts = sort_pitch_types(df_ext_trend['Pitch Type'].unique().tolist())
+    selected_pts = st.multiselect(
+        "個別投球プロット（左の図）に表示する球種を選択してください（複数選択可）",
+        options=trend_pts, default=trend_pts, key=f"{key_prefix}_ext_trend_selector"
+    )
 
     ext_sub_col1, ext_sub_col2 = st.columns(2)
 
     with ext_sub_col1:
-        st.write("▼ 個別投球プロット（全投球の推移）")
-        fig_ext_all_plot = px.scatter(
-            df_ext_trend,
-            x='Pitch_Index',
-            y=c_ext,
-            color='Month',
-            labels={'Pitch_Index': '投球数 (球目)', c_ext: 'エクステンション [m]', 'Month': '月'},
-            color_discrete_map=month_color_map,
-            hover_data=['Date', c_vel, 'Pitch Type']
-        )
-        fig_ext_all_plot.add_trace(go.Scatter(
-            x=df_ext_trend['Pitch_Index'],
-            y=df_ext_trend[c_ext],
-            mode='lines',
-            line=dict(color='gray', width=1, dash='dot'),
-            showlegend=False
-        ))
+        st.write("▼ 個別投球プロット（色＝球種、点線＝球種平均）")
+        fig_ext_all_plot = go.Figure()
+        for pt in selected_pts:
+            grp = df_ext_trend[df_ext_trend['Pitch Type'] == pt]
+            color = get_pitch_color(pt)
+            hover = [f"{pt}<br>{d}<br>{v:.2f}m" for d, v in zip(grp['Date'], grp[c_ext])]
+            add_glow_points(fig_ext_all_plot, grp['Pitch_Index'], grp[c_ext], get_pitch_symbol(pt, is_right_hand), color, pt, size=9, hovertext=hover)
+            fig_ext_all_plot.add_hline(y=float(grp[c_ext].mean()), line=dict(color=color, width=1.5, dash="dot"))
         fig_ext_all_plot.update_layout(
-            plot_bgcolor='white',
-            height=400,
-            yaxis=dict(gridcolor='lightgray', title='エクステンション [m]'),
-            xaxis=dict(gridcolor='lightgray', title='投球数 (球目)')
+            plot_bgcolor='#f7f9fd', height=460, margin=dict(l=10, r=10, t=10, b=10),
+            legend=dict(orientation='h', yanchor='top', y=-0.16, xanchor='center', x=0.5),
+            yaxis=dict(gridcolor='white', title='エクステンション [m]'),
+            xaxis=dict(gridcolor='white', title='投球数 (球目)')
         )
         st.plotly_chart(fig_ext_all_plot, use_container_width=True, key=f"{key_prefix}_ext_all_plot")
 
     with ext_sub_col2:
-        st.write("▼ 月毎の平均推移（平均プロットを線で繋いだグラフ）")
-        ext_month_avg = df_ext_trend.groupby('Month').agg({c_ext: 'mean'}).reset_index()
-
-        fig_ext_line = px.line(
-            ext_month_avg,
-            x='Month',
-            y=c_ext,
-            markers=True,
-            labels={'Month': '月', c_ext: '平均エクステンション [m]'},
-        )
-        fig_ext_line.update_traces(line=dict(width=3, color='#E60000'), marker=dict(size=10))
-        fig_ext_line.update_layout(
-            plot_bgcolor='white',
-            height=400,
-            yaxis=dict(gridcolor='lightgray', title='平均エクステンション [m]'),
-            xaxis=dict(gridcolor='lightgray', title='月')
-        )
-        st.plotly_chart(fig_ext_line, use_container_width=True, key=f"{key_prefix}_ext_line_avg")
+        st.write("▼ 月別の平均（投手の図の中にプロット）")
+        month_avg = df_ext_trend.dropna(subset=[c_rh]).groupby('Month')[[c_ext, c_rh]].mean().reset_index()
+        fig_ext_month = build_extension_fig()
+        fig_ext_month.add_trace(go.Scatter(x=month_avg[c_ext], y=month_avg[c_rh], mode='lines', showlegend=False,
+                                           hoverinfo='skip', line=dict(color='rgba(20,33,61,.45)', width=2)))
+        for _, r in month_avg.iterrows():
+            add_glow_points(fig_ext_month, [r[c_ext]], [r[c_rh]], 'circle', month_color_map.get(r['Month'], '#808080'),
+                            f"{r['Month']}  {r[c_ext]:.2f}m", size=15,
+                            hovertext=[f"{r['Month']}<br>エクステンション: {r[c_ext]:.2f}m<br>高さ: {r[c_rh]:.2f}m"])
+        st.plotly_chart(fig_ext_month, use_container_width=True, key=f"{key_prefix}_ext_line_avg")
 
 
 def render_sheet_5zone_vra_movement_section(
@@ -966,13 +1218,36 @@ def render_sheet_5zone_vra_movement_section(
                 st.info("ℹ️ このゾーンの変化量（HB / VB）データがありません。")
 
 
-# --- タブ構造 ---
-tab1, tab2 = st.tabs(["📊 分析フィードバック", "📥 投手データ登録・削除"])
+# --- 左メニュー(☰)構造 ---
+is_admin = st.session_state.get("is_admin", False)
+menu_items = ["🏠 ホーム", "📊 分析フィードバック"]
+if is_admin:
+    menu_items.append("📥 投手データ登録・削除")
+
+with st.sidebar:
+    st.markdown("### ⚾ 投球解析システム")
+    st.caption("管理者ログイン中" if is_admin else "ログイン中")
+    page = st.radio("メニュー", menu_items, key="nav_page", disabled=st.session_state['is_uploading'])
+
+    p_name = None
+    if page == "📊 分析フィードバック":
+        nav_df = st.session_state['pitch_df']
+        if not nav_df.empty and 'Player Name' in nav_df.columns:
+            st.divider()
+            p_name = st.selectbox("分析する選手", sorted(nav_df['Player Name'].dropna().unique()), key="pitch_view_p")
+
+    st.divider()
+    if st.button("ログアウト", use_container_width=True, disabled=st.session_state['is_uploading']):
+        st.session_state.clear()
+        st.rerun()
+
+if page == "🏠 ホーム":
+    render_home_page()
 
 # ==========================================
-# タブ2：投手データ登録・削除
+# 投手データ登録・削除（管理者のみ）
 # ==========================================
-with tab2:
+elif page == "📥 投手データ登録・削除" and is_admin:
     st.header("📝 投手データ管理（登録・削除）")
     
     if st.session_state['is_uploading']:
@@ -1240,10 +1515,10 @@ with tab2:
                             st.error(f"❌ 削除処理エラー: {ex}")
 
 # ==========================================
-# タブ1：分析フィードバック
+# 分析フィードバック
 # ==========================================
-with tab1:
-    st.header("投球解析フィードバック")
+elif page == "📊 分析フィードバック":
+    st.markdown(f'<div class="page-banner">📊 投球解析フィードバック ｜ {html.escape(str(p_name or ""))}</div>', unsafe_allow_html=True)
     
     df_all = st.session_state['pitch_df'].copy()
     df_all = standardize_pitch_types(df_all)
@@ -1257,11 +1532,8 @@ with tab1:
         else:
             df_all['Data Source'] = df_all['Data Source'].fillna("Trackman（トラックマン）")
             
-        available_players = sorted(df_all['Player Name'].dropna().unique())
-        
-        sel_c1, sel_c2, sel_c3, sel_c4 = st.columns(4)
-        with sel_c1:
-            p_name = st.selectbox("分析する選手", available_players, key="pitch_view_p")
+        st.caption("選手は左上の ☰ メニューから切り替えられます。")
+        sel_c2, sel_c3, sel_c4 = st.columns(3)
         
         df_player = df_all[df_all['Player Name'] == p_name].copy()
         
@@ -1466,7 +1738,7 @@ with tab1:
                 stats_df['sort_rank'] = stats_df['Pitch Type'].apply(get_pitch_rank)
                 stats_df = stats_df.sort_values(by=['sort_rank', 'Pitch Type']).drop(columns=['sort_rank']).reset_index(drop=True)
                 
-                st.dataframe(stats_df.style.format(precision=2), use_container_width=True)
+                render_summary_table(stats_df)
                 
                 active_pitch_types = sort_pitch_types(df_pos_source['Pitch Type'].dropna().unique().tolist()) if not df_pos_source.empty else []
                 category_orders_dict = {"Pitch Type": active_pitch_types}
@@ -1475,101 +1747,66 @@ with tab1:
                 # --- 📈 変化量マップ（Trackman基準・限定） ---
                 st.divider()
                 st.subheader("📈 変化量マップ（Trackman基準）")
-                plot_col1, plot_col2 = st.columns(2)
-                
-                hover_items = ['ID', 'Date', 'Data Type', c_vel]
-                if 'Data Source' in df_pos_source.columns:
-                    hover_items.append('Data Source')
-                    
-                with plot_col1:
-                    st.write("▼ 全投球プロット")
-                    fig_all = px.scatter(
-                        df_pos_source, 
-                        x=c_hb, 
-                        y=c_vb, 
-                        color='Pitch Type',
-                        symbol='Symbol',
-                        symbol_map=symbol_map_dict,
-                        range_x=[-60, 60], 
-                        range_y=[-60, 60], 
-                        color_discrete_map=COLOR_MAP_PITCH,
-                        category_orders=category_orders_dict,
-                        hover_data=hover_items
-                    )
-                    fig_all.add_hline(y=0, line_dash="dash", line_color="black")
-                    fig_all.add_vline(x=0, line_dash="dash", line_color="black")
-                    fig_all.update_layout(plot_bgcolor='white', width=550, height=550, yaxis=dict(scaleanchor="x", scaleratio=1, gridcolor='lightgray'), xaxis=dict(gridcolor='lightgray'))
-                    st.plotly_chart(fig_all, use_container_width=False, key="chart_hb_vb_all")
-                    
-                with plot_col2:
-                    st.write("▼ 球種別平均プロット")
-                    pos_stats = df_pos_source.groupby('Pitch Type').agg({c_hb: 'mean', c_vb: 'mean'}).reset_index()
-                    pos_stats = add_symbol_column(pos_stats, is_right_hand)
-                    pos_symbol_map = {s: s for s in pos_stats['Symbol'].unique()}
-                    
-                    fig_avg = px.scatter(
-                        pos_stats, 
-                        x=c_hb, 
-                        y=c_vb, 
-                        color='Pitch Type', 
-                        symbol='Symbol',
-                        symbol_map=pos_symbol_map,
-                        range_x=[-60, 60], 
-                        range_y=[-60, 60], 
-                        color_discrete_map=COLOR_MAP_PITCH,
-                        category_orders=category_orders_dict
-                    )
-                    fig_avg.update_traces(marker=dict(size=15))
-                    fig_avg.add_hline(y=0, line_dash="dash", line_color="black")
-                    fig_avg.add_vline(x=0, line_dash="dash", line_color="black")
-                    fig_avg.update_layout(plot_bgcolor='white', width=550, height=550, yaxis=dict(scaleanchor="x", scaleratio=1, gridcolor='lightgray'), xaxis=dict(gridcolor='lightgray'))
-                    st.plotly_chart(fig_avg, use_container_width=False, key="chart_hb_vb_avg")
-                
-                # --- 📈 月別の変化量平均マップ（球種選択可能・統一カラーマップ適用・文字なし仕様） ---
-                st.divider()
-                st.subheader("📈 月別の変化量平均マップ（Trackman基準 / 球種選択可能）")
-                
+
                 all_pts_month = sort_pitch_types(df_pos_source['Pitch Type'].dropna().unique().tolist())
                 selected_month_pts = st.multiselect(
-                    "月別変化量グラフに表示する球種を選択してください（複数選択可）", 
-                    options=all_pts_month, 
-                    default=all_pts_month, 
+                    "月別の図（右）に表示する球種を選択してください（複数選択可）",
+                    options=all_pts_month,
+                    default=all_pts_month,
                     key="month_vb_pitch_selector"
                 )
-                
-                if selected_month_pts:
-                    df_month_vb = df_pos_source[df_pos_source['Pitch Type'].isin(selected_month_pts)].dropna(subset=[c_hb, c_vb, 'Date']).copy()
-                    if not df_month_vb.empty:
-                        df_month_vb['Month'] = pd.to_datetime(df_month_vb['Date']).dt.strftime('%Y-%m')
-                        month_vb_stats = df_month_vb.groupby(['Month', 'Pitch Type']).agg({c_hb: 'mean', c_vb: 'mean'}).reset_index()
-                        
-                        fig_month_vb = px.scatter(
-                            month_vb_stats,
-                            x=c_hb,
-                            y=c_vb,
-                            color='Month',
-                            symbol='Pitch Type',
-                            range_x=[-60, 60],
-                            range_y=[-60, 60],
-                            labels={c_hb: '横変化量 HB [cm]', c_vb: '縦変化量 VB [cm]', 'Month': '月', 'Pitch Type': '球種'},
-                            color_discrete_map=month_color_map,
-                            hover_data=['Month', 'Pitch Type', c_hb, c_vb]
-                        )
-                        fig_month_vb.update_traces(marker=dict(size=14))
-                        fig_month_vb.add_hline(y=0, line_dash="dash", line_color="black")
-                        fig_month_vb.add_vline(x=0, line_dash="dash", line_color="black")
-                        fig_month_vb.update_layout(
-                            plot_bgcolor='white', 
-                            width=600, 
-                            height=600, 
-                            yaxis=dict(scaleanchor="x", scaleratio=1, gridcolor='lightgray', title='縦変化量 VB [cm]'), 
-                            xaxis=dict(gridcolor='lightgray', title='横変化量 HB [cm]')
-                        )
-                        st.plotly_chart(fig_month_vb, use_container_width=False, key="chart_month_vb_avg_map")
-                    else:
-                        st.info("選択された条件に一致するデータがありません。")
+                mov_df = df_pos_source.dropna(subset=['Pitch Type', c_hb, c_vb]) if {c_hb, c_vb} <= set(df_pos_source.columns) else pd.DataFrame()
+
+                if mov_df.empty:
+                    st.info("ℹ️ この条件に該当する変化量データ（Trackman）がありません。")
                 else:
-                    st.info("💡 表示する球種を上のボックスから1つ以上選択してください。")
+                    mov_pts = sort_pitch_types(mov_df['Pitch Type'].unique().tolist())
+                    plot_col1, plot_col2, plot_col3 = st.columns(3)
+
+                    with plot_col1:
+                        st.write("▼ 全投球プロット")
+                        fig_all = go.Figure()
+                        add_movement_backdrop(fig_all)
+                        for pt in mov_pts:
+                            grp = mov_df[mov_df['Pitch Type'] == pt]
+                            color = get_pitch_color(pt)
+                            if len(grp) >= 3:  # 球種ごとのまとまりを楕円で表示
+                                mx, my, sx, sy = grp[c_hb].mean(), grp[c_vb].mean(), grp[c_hb].std(), grp[c_vb].std()
+                                fig_all.add_shape(type="circle", x0=mx - 1.5 * sx, x1=mx + 1.5 * sx, y0=my - 1.5 * sy, y1=my + 1.5 * sy,
+                                                  fillcolor=hex_to_rgba(color, 0.14), line=dict(color=color, width=1.5))
+                            vel = grp[c_vel] if c_vel in grp.columns else [np.nan] * len(grp)
+                            hover = [f"{pt}<br>{d} {t}<br>球速 {v:.1f}km/h<br>HB {h:.1f} / VB {b:.1f}cm"
+                                     for d, t, v, h, b in zip(grp['Date'], grp['Data Type'], vel, grp[c_hb], grp[c_vb])]
+                            add_glow_points(fig_all, grp[c_hb], grp[c_vb], get_pitch_symbol(pt, is_right_hand), color, pt, size=9, hovertext=hover)
+                        style_movement_fig(fig_all)
+                        st.plotly_chart(fig_all, use_container_width=True, key="chart_hb_vb_all")
+
+                    with plot_col2:
+                        st.write("▼ 球種別平均プロット")
+                        fig_avg = go.Figure()
+                        add_movement_backdrop(fig_avg)
+                        for pt in mov_pts:
+                            grp = mov_df[mov_df['Pitch Type'] == pt]
+                            mx, my = float(grp[c_hb].mean()), float(grp[c_vb].mean())
+                            color = get_pitch_color(pt)
+                            fig_avg.add_shape(type="line", x0=0, y0=0, x1=mx, y1=my, line=dict(color=color, width=4), opacity=0.45)
+                            add_glow_points(fig_avg, [mx], [my], get_pitch_symbol(pt, is_right_hand), color, pt, size=18, text=[str(pt)],
+                                            hovertext=[f"{pt}<br>HB {mx:.1f}cm / VB {my:.1f}cm"])
+                        style_movement_fig(fig_avg)
+                        st.plotly_chart(fig_avg, use_container_width=True, key="chart_hb_vb_avg")
+
+                    with plot_col3:
+                        st.write("▼ 月別平均（色＝月 / 形＝球種）")
+                        df_month_vb = mov_df[mov_df['Pitch Type'].isin(selected_month_pts)].dropna(subset=['Date']).copy()
+                        if not df_month_vb.empty:
+                            df_month_vb['Month'] = pd.to_datetime(df_month_vb['Date']).dt.strftime('%Y-%m')
+                            fig_month_vb = go.Figure()
+                            add_movement_backdrop(fig_month_vb)
+                            add_month_points(fig_month_vb, df_month_vb, c_hb, c_vb, month_color_map, is_right_hand, "HB", "VB", "cm", 1)
+                            style_movement_fig(fig_month_vb)
+                            st.plotly_chart(fig_month_vb, use_container_width=True, key="chart_month_vb_avg_map")
+                        else:
+                            st.info("💡 表示する球種を1つ以上選択してください。")
 
                 # --- 📍 リリース位置プロット（Trackman基準・限定） ---
                 st.divider()
@@ -1619,28 +1856,24 @@ with tab1:
                 if c_vra in df_vra_source.columns and not df_vra_source[c_vra].dropna().empty:
                     ang_col1, ang_col2 = st.columns(2)
                     
-                    hover_items_ang = ['ID', 'Date', 'Data Type', c_vel, c_vra]
-                    if 'Data Source' in df_vra_source.columns: hover_items_ang.append('Data Source')
-                    
                     with ang_col1:
-                        st.write("▼ 投球別 縦リリース角度 [°]")
-                        fig_vra_all = px.scatter(
-                            df_vra_source.dropna(subset=[c_vra]),
-                            x=df_vra_source.dropna(subset=[c_vra]).index,
-                            y=c_vra,
-                            color='Pitch Type',
-                            symbol='Symbol',
-                            symbol_map={s: s for s in df_vra_source['Symbol'].unique()},
-                            labels={'x': '投球順 (ID)', c_vra: '縦リリース角度 [°]'},
-                            color_discrete_map=COLOR_MAP_PITCH,
-                            category_orders=category_orders_dict,
-                            hover_data=hover_items_ang
-                        )
+                        st.write("▼ 球種ごとの全投球 縦リリース角度 [°]（横線＝平均）")
+                        vra_df = df_vra_source.dropna(subset=[c_vra, 'Pitch Type'])
+                        vra_pts = sort_pitch_types(vra_df['Pitch Type'].unique().tolist())
+                        fig_vra_all = go.Figure()
+                        for idx_pt, pt in enumerate(vra_pts):
+                            grp = vra_df[vra_df['Pitch Type'] == pt]
+                            color = get_pitch_color(pt)
+                            # 点が重ならないように横に少しずらして並べる
+                            jitter = np.linspace(-0.3, 0.3, len(grp)) if len(grp) > 1 else np.array([0.0])
+                            hover = [f"{pt}<br>{d} {t}<br>{v:.2f}°" for d, t, v in zip(grp['Date'], grp['Data Type'], grp[c_vra])]
+                            add_glow_points(fig_vra_all, idx_pt + jitter, grp[c_vra], get_pitch_symbol(pt, is_right_hand), color, pt, size=8, hovertext=hover)
+                            mean_v = float(grp[c_vra].mean())
+                            fig_vra_all.add_shape(type="line", x0=idx_pt - 0.38, x1=idx_pt + 0.38, y0=mean_v, y1=mean_v, line=dict(color=color, width=4))
                         fig_vra_all.add_hline(y=0, line_dash="dash", line_color="gray")
                         fig_vra_all.update_layout(
-                            plot_bgcolor='white', 
-                            height=400, 
-                            xaxis=dict(title='投球順 (ID)', gridcolor='lightgray'), 
+                            plot_bgcolor='white', height=400, showlegend=False,
+                            xaxis=dict(title='球種', tickmode='array', tickvals=list(range(len(vra_pts))), ticktext=[str(p) for p in vra_pts], showgrid=False, zeroline=False),
                             yaxis=dict(title='縦リリース角度 [°]', gridcolor='lightgray')
                         )
                         st.plotly_chart(fig_vra_all, use_container_width=True, key="chart_vert_rel_angle_all")
@@ -1712,81 +1945,15 @@ with tab1:
                         symbol_map_dict, category_orders_dict, month_color_map, key_prefix="chart"
                     )
                     
-                # --- ⚾️ 3Dスピンビジュアライザー（Rapsodo回転データ参照） ---
+                # --- ⚾️ 回転イメージ（Rapsodo回転データ参照） ---
                 st.divider()
-                st.subheader("⚾️ 3D軌道（Rapsodo回転データ参照）")
-                valid_df = df_rot_source.dropna(subset=['Pitch Type', c_dir, c_rev])
+                st.subheader("⚾️ 回転イメージ（Rapsodo回転データ参照）")
+                if {'Pitch Type', c_dir, c_rev} <= set(df_rot_source.columns):
+                    valid_df = df_rot_source.dropna(subset=['Pitch Type', c_dir, c_rev])
+                else:
+                    valid_df = pd.DataFrame()
                 
                 if not valid_df.empty:
-                    available_types = sort_pitch_types(valid_df['Pitch Type'].dropna().unique().tolist())
-                    sel_type = st.selectbox("球種を選択して回転を確認:", available_types, key="pitch_viz_select")
-                    
-                    subset = valid_df[valid_df['Pitch Type'] == sel_type]
-                    avg_rpm = subset[c_rev].mean()
-                    avg_eff = subset[c_eff].mean() if c_eff in subset.columns else 100.0
-                    avg_tilt_str = str(subset[c_dir].iloc[0])
-                    tilt_deg = time_to_degrees(avg_tilt_str)
-                    
-                    st.write(f"**{sel_type}** の平均データ： 回転数 {avg_rpm:.0f} RPM / 効率 {avg_eff:.1f}% / Tilt {avg_tilt_str}")
-                    
-                    t = np.linspace(0, 2 * np.pi, 200)
-                    alpha = 0.4
-                    sx, sy, sz = np.cos(t) + alpha * np.cos(3*t), np.sin(t) - alpha * np.sin(3*t), 2 * np.sqrt(alpha * (1 - alpha)) * np.sin(2*t)
-                    base_pts = np.vstack([sx, sz, sy]).T 
-                    
-                    tilt_rad = np.deg2rad(tilt_deg)
-                    rot_y = np.array([[np.cos(tilt_rad), 0, -np.sin(tilt_rad)], [0, 1, 0], [np.sin(tilt_rad), 0, np.cos(tilt_rad)]])
-                    gyro_rad = np.deg2rad((100 - avg_eff) * 0.9)
-                    g_sign = -1 if is_right_hand else 1
-                    rot_gyro = np.array([[1, 0, 0], [0, np.cos(gyro_rad), g_sign*np.sin(gyro_rad)], [0, -g_sign*np.sin(gyro_rad), np.cos(gyro_rad)]])
-                    
-                    combined_rot = rot_y @ rot_gyro
-                    axis = combined_rot @ np.array([0.0, 0.0, 1.0])
-                    seam_points = (base_pts @ combined_rot.T).tolist()
-                    multiplier = -1 if any(k in sel_type.lower() for k in ["cut", "slider", "sl", "curve"]) else 1
-                    
-                    seam_json = json.dumps(seam_points)
-                    axis_json = json.dumps(axis.tolist())
-                    
-                    html_code = f"""
-                    <div id="ball_canvas" style="width:100%; height:600px;"></div>
-                    <script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
-                    <script>
-                        (function() {{
-                            var points = {seam_json};
-                            var axis = {axis_json};
-                            var rpm = {avg_rpm};
-                            var mult = {multiplier};
-                            var cur_angle = 0;
-                            function rotate(p, ax, a) {{
-                                var c = Math.cos(a), s = Math.sin(a), u = ax[0], v = ax[1], w = ax[2];
-                                return [
-                                    p[0]*(c+u*u*(1-c)) + p[1]*(u*v*(1-c)-w*s) + p[2]*(u*w*(1-c)+v*s),
-                                    p[0]*(v*u*(1-c)+w*s) + p[1]*(c+v*v*(1-c)) + p[2]*(v*w*(1-c)-u*s),
-                                    p[0]*(w*u*(1-c)-v*s) + p[1]*(w*v*(1-c)+u*s) + p[2]*(c+w*w*(1-c))
-                                ];
-                            }}
-                            var data = [
-                                {{ type: 'scatter3d', mode: 'lines', x: [], y: [], z: [], line: {{color: '#BC1010', width: 15}} }},
-                                {{ type: 'scatter3d', mode: 'lines', x: [axis[0]*-1.5, axis[0]*1.5], y: [axis[1]*-1.5, axis[1]*1.5], z: [axis[2]*-1.5, axis[2]*1.5], line: {{color: '#333', width: 5}} }}
-                            ];
-                            var layout = {{
-                                scene: {{ xaxis: {{visible:false}}, yaxis: {{visible:false}}, zaxis: {{visible:false}}, aspectmode:'cube', camera: {{eye: {{x:1.5, y:1.5, z:1.5}} }} }},
-                                margin: {{l:0, r:0, b:0, t:0}}
-                            }};
-                            Plotly.newPlot('ball_canvas', data, layout, {{responsive: true}});
-                            function animate() {{
-                                cur_angle -= mult * (rpm / 60) * (2 * Math.PI) / 60;
-                                var rx = [], ry = [], rz = [];
-                                for(var i=0; i<points.length; i++) {{
-                                    var r = rotate(points[i], axis, cur_angle);
-                                    rx.push(r[0]); ry.push(r[1]); rz.push(r[2]);
-                                }}
-                                Plotly.restyle('ball_canvas', {{x: [rx, null], y: [ry, null], z: [rz, null]}}, [0]);
-                                requestAnimationFrame(animate);
-                            }}
-                            animate();
-                        }})();
-                    </script>
-                    """
-                    st.components.v1.html(html_code, height=600)
+                    render_spin_image(valid_df, c_dir, c_rev, c_eff, is_right_hand)
+                else:
+                    st.info("ℹ️ この条件に該当する回転データがありません。")
