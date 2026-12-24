@@ -1755,6 +1755,7 @@ GAME_COLUMNS = ['日付', '投手名', '投手投げ手左右', '登板順', '�
                 '打球性質', '打席結果', '打球方向', '得点数', '自責点', '投球後アウトカウント', '暴投有無',
                 '投球位置x座標', '投球位置y座標', '打球位置x座標', '打球位置y座標'] + RESPONSIBLE_COLS
 ZONE_MIN, ZONE_MAX = 64.0, 236.0  # 投球位置座標でのストライクゾーンの端
+VIEW_X, VIEW_Y = (-50, 350), (-40, 340)  # 投球位置図の表示範囲
 
 GAME_PITCH_MAP = {"ストレート": "Fastball", "カーブ": "Curveball", "スライダー": "Slider", "スイーパー": "Sweeper", "カットボール": "Cutter",
                   "フォーク": "Splitter", "スプリット": "Splitter", "チェンジアップ": "Changeup", "ツーシーム": "2seam", "シンカー": "2seam"}
@@ -2035,24 +2036,37 @@ def situation_filters(own):
     return mask, active
 
 def location_figure(pitches, catcher_view, is_right):
+    """入力アプリと同じ座標系で描く(外枠 x:-50〜350 y:-40〜340 / 内枠 0〜300)"""
     fig = go.Figure()
     flip = (lambda x: 300 - x) if catcher_view else (lambda x: x)
-    fig.add_shape(type="rect", x0=ZONE_MIN, x1=ZONE_MAX, y0=ZONE_MIN, y1=ZONE_MAX, line=dict(color="#14213d", width=3), fillcolor="#ffffff", layer="below")
+
+    def shape(kind, color, width, **kw):
+        fig.add_shape(type=kind, line=dict(color=color, width=width), layer="below", **kw)
+
+    shape("rect", "#3f6fe0", 2, x0=VIEW_X[0], x1=VIEW_X[1], y0=VIEW_Y[0], y1=VIEW_Y[1])  # 外枠
+    shape("rect", "#b4c8f5", 2, x0=0, x1=300, y0=0, y1=300)  # 内枠
+    for left in (True, False):  # 打席の線
+        m = (lambda x: x) if left else (lambda x: 300 - x)
+        shape("line", "#c4c4c4", 7, x0=m(VIEW_X[0]), x1=m(68), y0=12, y1=12)
+        shape("line", "#c4c4c4", 7, x0=m(36), x1=m(63), y0=VIEW_Y[0], y1=42)
+    plate = ("M 63,-17 L 237,-17 L 237,-28 L 150,-40 L 63,-28 Z" if catcher_view
+             else "M 63,-40 L 63,-29 L 150,-17 L 237,-29 L 237,-40 Z")
+    fig.add_shape(type="path", path=plate, line=dict(width=0), fillcolor="#c4c4c4", layer="below")
+    step = (ZONE_MAX - ZONE_MIN) / 3
     for i in (1, 2):
-        v = ZONE_MIN + (ZONE_MAX - ZONE_MIN) * i / 3
-        fig.add_shape(type="line", x0=v, x1=v, y0=ZONE_MIN, y1=ZONE_MAX, line=dict(color="#9aa6bd", width=1, dash="dot"), layer="below")
-        fig.add_shape(type="line", x0=ZONE_MIN, x1=ZONE_MAX, y0=v, y1=v, line=dict(color="#9aa6bd", width=1, dash="dot"), layer="below")
-    fig.add_shape(type="path", path="M 150,-28 L 200,-16 L 200,-6 L 100,-6 L 100,-16 Z" if catcher_view else "M 100,-28 L 200,-28 L 200,-18 L 150,-6 L 100,-18 Z",
-                  line=dict(color="#14213d", width=2), fillcolor="white")
+        v = ZONE_MIN + step * i
+        shape("line", "#b4c8f5", 2, x0=v, x1=v, y0=ZONE_MIN, y1=ZONE_MAX)
+        shape("line", "#b4c8f5", 2, x0=ZONE_MIN, x1=ZONE_MAX, y0=v, y1=v)
+    shape("rect", "#2f62d9", 3, x0=ZONE_MIN, x1=ZONE_MAX, y0=ZONE_MIN, y1=ZONE_MAX)  # ストライクゾーン
     for pt in sort_pitch_types(pitches['球種'].dropna().tolist()):
         g = pitches[pitches['球種'] == pt]
         hover = [f"{pt} {'' if pd.isna(v) or v == 0 else f'{v:.0f}km/h'}<br>{b:.0f}B{s:.0f}S {o:.0f}アウト<br>{r if pd.notna(r) else c if pd.notna(c) else ''}"
                  for v, b, s, o, r, c in zip(g['球速'], g['ボールカウント'], g['ストライクカウント'], g['アウトカウント'], g['打席結果'], g['投球結果'])]
         add_glow_points(fig, flip(g['投球位置x座標']), g['投球位置y座標'], get_pitch_symbol(pt, is_right), get_pitch_color(pt), pt, size=12, hovertext=hover)
-    fig.update_layout(height=560, margin=dict(l=10, r=10, t=10, b=10), paper_bgcolor=SKY_COLOR, plot_bgcolor=SKY_COLOR,
-                      legend=dict(orientation='h', yanchor='top', y=-0.02, xanchor='center', x=0.5))
-    fig.update_xaxes(range=[-5, 305], visible=False, constrain='domain')
-    fig.update_yaxes(range=[-40, 315], visible=False, scaleanchor="x", scaleratio=1, constrain='domain')
+    fig.update_layout(height=600, margin=dict(l=10, r=10, t=10, b=10), paper_bgcolor="#ffffff", plot_bgcolor="#ffffff",
+                      font=dict(color="#14213d"), legend=dict(orientation='h', yanchor='top', y=-0.02, xanchor='center', x=0.5))
+    fig.update_xaxes(range=[VIEW_X[0] - 4, VIEW_X[1] + 4], visible=False, constrain='domain')
+    fig.update_yaxes(range=[VIEW_Y[0] - 4, VIEW_Y[1] + 4], visible=False, scaleanchor="x", scaleratio=1, constrain='domain')
     return fig
 
 def spray_figure(balls, is_right):
@@ -2086,7 +2100,7 @@ def spray_figure(balls, is_right):
             hovertext=[f"{pt}<br>{r}<br>{k if pd.notna(k) else ''}" for r, k in zip(g['打席結果'], g['打球性質'])], hoverinfo='text',
             marker=dict(size=[18 if h else 13 for h in is_hit], symbol=symbol, color=get_pitch_color(pt),
                         line=dict(width=[3 if h else 1 for h in is_hit], color=['#ffffff' if h else '#14213d' for h in is_hit]))))
-    fig.update_layout(height=560, margin=dict(l=10, r=10, t=10, b=10), paper_bgcolor=SKY_COLOR, plot_bgcolor=SKY_COLOR,
+    fig.update_layout(height=600, margin=dict(l=10, r=10, t=10, b=10), paper_bgcolor=SKY_COLOR, plot_bgcolor=SKY_COLOR,
                       legend=dict(orientation='h', yanchor='top', y=-0.02, xanchor='center', x=0.5))
     fig.update_xaxes(range=[-240, 240], visible=False, constrain='domain')
     fig.update_yaxes(range=[-55, 345], visible=False, scaleanchor="x", scaleratio=1, constrain='domain')
