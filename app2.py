@@ -965,37 +965,44 @@ def render_rankings(df):
                      f'<div style="padding:0 10px 8px">{body or "<div style=padding:12px>データなし</div>"}</div></div>', unsafe_allow_html=True)
     st.caption("投手ごとの平均値。回転効率はストレートの値、スライダーはスイーパーを含み横変化の大きさ順、落ちる球は縦変化量が小さい順。")
 
-def add_number_markers(fig, per, cx, cy):
-    """プロットそのものを背番号入りの丸にする"""
-    for _, r in per.iterrows():
-        name, x, y = r['Player Name'], float(r[cx]), float(r[cy])
+def spread_points(points, gap_x, gap_y, rounds=300):
+    """重なる丸だけを、読める最小限の距離まで離す"""
+    pos = np.array(points, dtype=float) / [gap_x, gap_y]  # 丸の直径=1の座標
+    for _ in range(rounds):
+        moved = False
+        for a in range(len(pos)):
+            for b in range(a + 1, len(pos)):
+                d = pos[b] - pos[a]
+                dist = float(np.hypot(*d))
+                if dist < 0.999:
+                    unit = d / dist if dist > 1e-6 else np.array([np.cos(b * 2.4), np.sin(b * 2.4)])
+                    pos[a] -= unit * (1 - dist) / 2
+                    pos[b] += unit * (1 - dist) / 2
+                    moved = True
+        if not moved:
+            break
+    return pos * [gap_x, gap_y]
+
+def add_number_markers(fig, per, cx, cy, gap=None):
+    """プロットそのものを背番号入りの丸にする(gapを指定すると重なりをずらす)"""
+    real = per[[cx, cy]].to_numpy(dtype=float)
+    shown = spread_points(real, *gap) if gap else real
+    for (_, r), (x, y) in zip(per.iterrows(), shown):
+        name = r['Player Name']
         fig.add_trace(go.Scatter(
-            x=[x], y=[y], mode='markers+text', name=name,
+            x=[float(x)], y=[float(y)], mode='markers+text', name=name,
             text=[f"<b>{player_number(name)}</b>"], textposition='middle center', textfont=dict(color='white', size=11),
             marker=dict(size=23, color='#14457a' if PLAYER_HANDS.get(name) == "左" else '#c8102e', line=dict(width=1.5, color='white')),
-            hovertext=f"{name}<br>{x:.2f}m / 高さ {y:.2f}m", hoverinfo='text'))
+            hovertext=f"{name}<br>{float(r[cx]):.2f}m / 高さ {float(r[cy]):.2f}m", hoverinfo='text'))
 
-def team_position_fig(per, cx, team_x, team_y, xname, zoomed, background):
-    """チームの位置プロット。拡大表示は重なりにくいようにデータの周りだけを表示"""
-    if zoomed:
-        fig = go.Figure()
-        add_sky_backdrop(fig)
-        def padded(values):
-            pad = max((values.max() - values.min()) * 0.15, 0.008)
-            return [float(values.min() - pad), float(values.max() + pad)]
-        x_range, y_range = padded(per[cx]), padded(per['RelHeight'])
-    else:
-        fig, x_range, y_range = background()
-    fig.add_vline(x=team_x, line=dict(color='rgba(20,33,61,.45)', width=1.5, dash='dash'))
-    fig.add_hline(y=team_y, line=dict(color='rgba(20,33,61,.45)', width=1.5, dash='dash'))
-    add_number_markers(fig, per, cx, 'RelHeight')
-    fig.add_trace(go.Scatter(x=[None], y=[None], mode='lines', name=f'チーム平均（点線） {team_x:.2f}m / {team_y:.2f}m',
-                             line=dict(color='rgba(20,33,61,.45)', dash='dash')))
-    fig.update_layout(height=560, margin=dict(l=10, r=10, t=10, b=10),
-                      legend=dict(orientation='h', yanchor='top', y=-0.13, xanchor='center', x=0.5, title_text=''))
-    fig.update_xaxes(range=x_range, title=xname, gridcolor='white', zeroline=False)
-    fig.update_yaxes(range=y_range, title='高さ [m]', gridcolor='white', zeroline=False, scaleanchor=None)
-    return fig
+def add_team_lines(fig, x, y):
+    """チーム平均は番号を隠さないように点線で表示"""
+    if pd.isna(x) or pd.isna(y):
+        return
+    style = dict(color='rgba(20,33,61,.45)', width=1.5, dash='dash')
+    fig.add_vline(x=x, line=style)
+    fig.add_hline(y=y, line=style)
+    fig.add_trace(go.Scatter(x=[None], y=[None], mode='lines', line=style, name=f'チーム平均（点線） {x:.2f}m / {y:.2f}m'))
 
 def render_home_page():
     """ホーム画面"""
@@ -1074,27 +1081,34 @@ def render_home_page():
         style_movement_fig(fig)
         show_chart(fig, "home_movement")
 
-    zoomed = st.radio("位置の図の表示", ["拡大（番号が重なりにくい）", "全体（投手の図つき）"], horizontal=True, key="home_zoom").startswith("拡大")
+    nudge = st.checkbox("重なる背番号を少しずらして表示（外すと実際の位置）", value=True, key="home_nudge")
     c3, c4 = st.columns(2)
     with c3:
-        st.write("▼ チーム平均 リリース位置（右投手換算）")
-        per = release.groupby('Player Name')[['RelSide', 'RelHeight']].mean().reset_index()
+        st.write("▼ チーム平均 リリース位置（投手目線・右投手換算）")
+        # 図には全投手を表示(チーム平均の計算対象は今まで通り)
+        shown = trackman.dropna(subset=['RelHeight', 'RelSide']).copy()
+        shown['RelSide'] = shown['RelSide'].abs()
+        per = shown.groupby('Player Name')[['RelSide', 'RelHeight']].mean().reset_index()
         if not per.empty:
-            def release_background():
-                fig = go.Figure()
-                add_sky_backdrop(fig)
-                add_pitcher_url_background(fig, True)
-                return (fig, [0.0, max(1.2, float(per['RelSide'].max()) + 0.1)],
-                        [min(1.0, float(per['RelHeight'].min()) - 0.1), max(2.2, float(per['RelHeight'].max()) + 0.1)])
-            show_chart(team_position_fig(per, 'RelSide', avg_rs, avg_rh, '左右 [m]', zoomed, release_background), "home_release")
+            fig = go.Figure()
+            add_sky_backdrop(fig)
+            add_pitcher_url_background(fig, True)
+            add_team_lines(fig, avg_rs, avg_rh)
+            add_number_markers(fig, per, 'RelSide', 'RelHeight', gap=(0.065, 0.065) if nudge else None)
+            style_release_fig(fig, [0.0, max(1.2, float(per['RelSide'].max()) + 0.15)],
+                              [min(1.0, float(per['RelHeight'].min()) - 0.15), max(2.2, float(per['RelHeight'].max()) + 0.15)])
+            fig.update_layout(height=600)
+            show_chart(fig, "home_release")
     with c4:
         st.write("▼ チーム平均 エクステンション")
         per = trackman.dropna(subset=['Extension', 'RelHeight']).groupby('Player Name')[['Extension', 'RelHeight']].mean().reset_index()
         if not per.empty:
-            def extension_background():
-                return build_extension_fig(), [-0.1, 2.5], [-0.12, 2.3]
-            show_chart(team_position_fig(per, 'Extension', float(per['Extension'].mean()), float(per['RelHeight'].mean()),
-                                         'エクステンション [m]', zoomed, extension_background), "home_extension")
+            fig = build_extension_fig()
+            add_team_lines(fig, float(per['Extension'].mean()), float(per['RelHeight'].mean()))
+            add_number_markers(fig, per, 'Extension', 'RelHeight', gap=(0.10, 0.11) if nudge else None)
+            fig.update_layout(height=600)
+            show_chart(fig, "home_extension")
+    st.caption("図をドラッグで囲むと拡大、ダブルクリックで元に戻ります。凡例を押すと選手ごとに表示を切り替えられます。")
 
     # 各投手の投球割合
     st.divider()
