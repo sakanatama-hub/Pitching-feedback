@@ -1,3 +1,4 @@
+import hashlib
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -1819,6 +1820,55 @@ def read_game_table(file):
             continue
     raise ValueError("CSVの文字コードを判別できません。UTF-8かShift-JISで保存してください。")
 
+def judge_decision(raw):
+    """スコアの推移から勝ち投手・負け投手を判定する(公認野球規則の考え方)"""
+    none = {"score": None, "win": "なし", "lose": "なし", "why": "スコアの列がないため判定できません。手で選んでください。"}
+    cols = ['イニング', '表/裏', '投球後ホーム得点', '投球後ビジター得点', '得点数', '投手チーム', '投手名']
+    if any(c not in raw.columns for c in cols):
+        return none
+    mine = raw['投手チーム'].astype(str).str.contains(OUR_TEAM)
+    is_home = (raw.loc[mine, '表/裏'].astype(str) == "表").mean() > 0.5  # 表に投げる=後攻(ホーム)
+    us, them = ('投球後ホーム得点', '投球後ビジター得点') if is_home else ('投球後ビジター得点', '投球後ホーム得点')
+
+    pitchers = list(dict.fromkeys(raw.loc[mine, '投手名'].dropna().map(clean_name)))
+    starter = pitchers[0]
+    current, win, lose, diff, ours, theirs = starter, None, None, 0, 0, 0
+    outs, allowed = {p: 0 for p in pitchers}, {p: 0 for p in pitchers}
+    for i, r in raw.iterrows():
+        if mine[i] and pd.notna(r['投手名']):
+            current = clean_name(r['投手名'])
+            gained = r.get('投球後アウトカウント', np.nan) - r.get('アウトカウント', np.nan)
+            outs[current] += int(gained) if pd.notna(gained) and gained > 0 else 0
+            for k in range(int(r['得点数']) if pd.notna(r['得点数']) else 0):
+                owner = r.get(f'責任投手{k + 1}')
+                owner = clean_name(owner) if pd.notna(owner) else current
+                allowed[owner] = allowed.get(owner, 0) + 1
+        new_ours = int(r[us]) if pd.notna(r[us]) else ours
+        new_theirs = int(r[them]) if pd.notna(r[them]) else theirs
+        new_diff = new_ours - new_theirs
+        if new_diff > 0 and diff <= 0:  # 勝ち越し: その時点の投手が勝ち投手の候補
+            win, lose = current, None
+        elif new_diff < 0 and diff >= 0:  # 勝ち越された: 決勝点の走者の責任投手
+            owner = r.get(f'責任投手{diff + 1}') if diff + 1 <= len(RESPONSIBLE_COLS) else None
+            lose, win = (clean_name(owner) if pd.notna(owner) else current), None
+        elif new_diff == 0:
+            win = lose = None
+        ours, theirs, diff = new_ours, new_theirs, new_diff
+
+    score = (ours, theirs)
+    if diff == 0:
+        return {"score": score, "win": "なし", "lose": "なし", "why": "引き分けのため、勝敗はつきません。"}
+    if diff < 0:
+        return {"score": score, "win": "なし", "lose": lose or "なし", "why": "決勝点になった走者を出した投手（責任投手）を負け投手にしています。"}
+    need = 15 if raw['イニング'].max() >= 6 else 12
+    if win == starter and len(pitchers) > 1 and outs[starter] < need:
+        relievers = [p for p in pitchers if p != starter]
+        win = min(relievers, key=lambda p: (allowed.get(p, 0), -outs[p], pitchers.index(p)))
+        why = f"先発が{need // 3}回を投げていないため、救援投手のうち失点が少なく投球回が長い投手を勝ち投手にしています。"
+    else:
+        why = "最後に勝ち越した時点で投げていた投手を勝ち投手にしています。"
+    return {"score": score, "win": win or "なし", "lose": "なし", "why": why}
+
 def parse_game_file(file):
     """試合の1球データ(Excel)から自チームの投手の行を取り出す"""
     raw = read_game_table(file)
@@ -1836,7 +1886,7 @@ def parse_game_file(file):
     ours.loc[ours['投手名'].astype(str).str.contains("加藤") & (ours['球種'] == "Slider"), '球種'] = "Sweeper"
     ours['日付'] = pd.to_datetime(ours['日付']).dt.strftime('%Y-%m-%d')
     stadium = str(raw['球場'].dropna().iloc[0]) if '球場' in raw.columns and raw['球場'].notna().any() else ""
-    return ours, opponent, stadium
+    return ours, opponent, stadium, judge_decision(raw)
 
 # ---------- 成績の計算 ----------
 def add_game_flags(df):
@@ -2100,58 +2150,96 @@ def render_game_detail(name):
 - K%・BB%の分母は打者数（BBに死球は含みません）。LOB%＝(安打＋四球＋死球−失点)÷(安打＋四球＋死球−1.4×本塁打)
 """)
 
+def register_games(files, n):
+    """選んだ試合ファイルを確認して、まとめて登録する"""
+    try:
+        current = load_game_data()
+    except Exception as e:
+        st.error(f"❌ {e}")
+        return
+    registered = set() if current.empty else set(current['GameID'])
+
+    parsed, seen = [], set()
+    for file in files:
+        digest = hashlib.md5(file.getvalue()).hexdigest()[:10]
+        if digest in seen:
+            st.warning(f"⚠️ {file.name} は同じ内容のファイルがあるため、1回だけ登録します。")
+            continue
+        seen.add(digest)
+        try:
+            parsed.append((file.name, digest, parse_game_file(file)))
+        except Exception as e:
+            st.error(f"❌ {file.name} を読み込めません: {e}")
+    if not parsed:
+        return
+    parsed.sort(key=lambda x: (x[2][0]['日付'].iloc[0], x[0]))
+
+    games, counts = [], {}
+    for filename, key, (rows, opponent, stadium, decision) in parsed:
+        date_str = rows['日付'].iloc[0]
+        pitchers = list(dict.fromkeys(rows['投手名'].dropna()))
+        default_no = counts[(date_str, opponent)] = counts.get((date_str, opponent), 0) + 1
+        score = decision["score"]
+        score_text = f"{score[0]} - {score[1]}（{'勝ち' if score[0] > score[1] else '負け' if score[0] < score[1] else '引き分け'}）" if score else "不明"
+        with st.container(border=True):
+            st.markdown(f"**📅 {date_str} ｜ {OUR_TEAM} {score_text} ｜ 対戦相手：{opponent}**")
+            st.caption(filename)
+            c1, c2, c3, c4 = st.columns(4)
+            game_type = c1.radio("試合種別", GAME_TYPES, index=1 if "公式" in stadium else 0, horizontal=True, key=f"game_type_{n}_{key}")
+            number = c2.number_input("この日の第何試合", min_value=1, max_value=9, value=default_no, key=f"game_no_{n}_{key}_{default_no}")
+            options = ["なし"] + pitchers
+            winner = c3.selectbox("勝ち投手（自動判定）", options, index=options.index(decision["win"]) if decision["win"] in options else 0,
+                                  key=f"game_win_{n}_{key}")
+            loser = c4.selectbox("負け投手（自動判定）", options, index=options.index(decision["lose"]) if decision["lose"] in options else 0,
+                                 key=f"game_lose_{n}_{key}")
+            st.caption(f"判定理由：{decision['why']} 違う場合は上の欄で選び直せます。")
+            preview = []
+            tmp = rows.assign(GameID="preview", 勝敗="")
+            for p in pitchers:
+                stats = game_stats(tmp, p)
+                mark = "勝" if p == winner else "負" if p == loser else ""
+                preview.append({"投手": p, "勝敗": mark, "投球回": stats["投球イニング"], "球数": stats["球数"],
+                                "打者": stats["打者数"], "失点": stats["失点"], "自責点": stats["自責点"]})
+            st.dataframe(pd.DataFrame(preview), use_container_width=True, hide_index=True)
+        games.append({"id": f"{date_str}|{opponent}|{int(number)}", "rows": rows, "type": game_type, "opponent": opponent,
+                      "date": date_str, "score": score_text, "win": winner, "lose": loser})
+
+    st.markdown("#### ✅ 登録内容の確認")
+    st.dataframe(pd.DataFrame([{"日付": g["date"], "相手": g["opponent"], "試合種別": g["type"], "スコア": g["score"],
+                                "勝ち投手": g["win"], "負け投手": g["lose"],
+                                "登録": "上書き" if g["id"] in registered else "新規"} for g in games]),
+                 use_container_width=True, hide_index=True)
+    ids = [g["id"] for g in games]
+    problems = []
+    if len(ids) != len(set(ids)):
+        problems.append("同じ日・同じ相手の試合が重なっています。「この日の第何試合」を変えてください。")
+    problems += [f"{g['date']} の勝ち投手と負け投手が同じです。" for g in games if g["win"] != "なし" and g["win"] == g["lose"]]
+    for p in problems:
+        st.error(p)
+    if st.button(f"🚀 {len(games)}試合を登録する", type="primary", use_container_width=True, key=f"game_save_{n}", disabled=bool(problems)):
+        added = [g["rows"].assign(GameID=g["id"], 試合種別=g["type"], 対戦相手=g["opponent"],
+                                  勝敗=np.where(g["rows"]['投手名'] == g["win"], "勝", np.where(g["rows"]['投手名'] == g["lose"], "敗", "")))
+                 for g in games]
+        kept = current if current.empty else current[~current['GameID'].isin(ids)]
+        with st.spinner("GitHubに保存しています..."):
+            ok, msg = save_game_data(pd.concat([kept] + added, ignore_index=True), f"Add {len(games)} game(s)")
+        if ok:
+            st.session_state["game_upload_no"] = n + 1
+            st.session_state["game_message"] = f"🎉 {len(games)}試合を登録しました。"
+            st.rerun()
+        else:
+            st.error(f"❌ {msg}")
+
 def render_game_admin():
     """管理者: 試合データの登録・削除"""
     st.subheader("🏟️ 試合データの登録")
     if st.session_state.get("game_message"):
         st.success(st.session_state.pop("game_message"))
     n = st.session_state.get("game_upload_no", 0)
-    file = st.file_uploader("試合の1球データ（Excel・CSV）を選択", type=['xlsx', 'xls', 'csv'], key=f"game_file_{n}")
-    if file is not None:
-        try:
-            rows, opponent, stadium = parse_game_file(file)
-        except Exception as e:
-            st.error(f"❌ ファイルを読み込めません: {e}")
-        else:
-            date_str = rows['日付'].iloc[0]
-            pitchers = list(dict.fromkeys(rows['投手名'].dropna()))
-            st.info(f"📅 {date_str} ｜ 対戦相手：{opponent} ｜ 投手：{'、'.join(pitchers)}")
-            c1, c2 = st.columns(2)
-            game_type = c1.radio("試合種別", GAME_TYPES, index=1 if "公式" in stadium else 0, horizontal=True, key=f"game_type_{n}")
-            number = c2.number_input("同じ日・同じ相手の第何試合か", min_value=1, max_value=3, value=1, key=f"game_no_{n}")
-            c3, c4 = st.columns(2)
-            winner = c3.selectbox("勝ち投手（いなければ「なし」）", ["なし"] + pitchers, key=f"game_win_{n}")
-            loser = c4.selectbox("負け投手（いなければ「なし」）", ["なし"] + pitchers, key=f"game_lose_{n}")
-            preview = []
-            tmp = rows.assign(GameID="preview", 勝敗="")
-            for p in pitchers:
-                s = game_stats(tmp, p)
-                preview.append({"投手": p, "投球回": s["投球イニング"], "球数": s["球数"], "打者": s["打者数"], "失点": s["失点"], "自責点": s["自責点"]})
-            st.dataframe(pd.DataFrame(preview), use_container_width=True, hide_index=True)
-            game_id = f"{date_str}|{opponent}|{int(number)}"
-            try:
-                current = load_game_data()
-            except Exception as e:
-                st.error(f"❌ {e}")
-                return
-            exists = not current.empty and game_id in set(current['GameID'])
-            if exists:
-                st.warning("この試合は登録済みです。登録すると上書きします。")
-            if winner != "なし" and winner == loser:
-                st.error("勝ち投手と負け投手が同じです。")
-            elif st.button("🚀 試合データを登録する", type="primary", use_container_width=True, key=f"game_save_{n}"):
-                rows = rows.assign(GameID=game_id, 試合種別=game_type, 対戦相手=opponent,
-                                   勝敗=np.where(rows['投手名'] == winner, "勝", np.where(rows['投手名'] == loser, "敗", "")))
-                if exists:
-                    current = current[current['GameID'] != game_id]
-                with st.spinner("GitHubに保存しています..."):
-                    ok, msg = save_game_data(pd.concat([current, rows], ignore_index=True), f"Add game data {date_str}")
-                if ok:
-                    st.session_state["game_upload_no"] = n + 1
-                    st.session_state["game_message"] = f"🎉 {date_str} {opponent}戦を登録しました。"
-                    st.rerun()
-                else:
-                    st.error(f"❌ {msg}")
+    files = st.file_uploader("試合の1球データ（Excel・CSV）を選択（複数選択できます）", type=['xlsx', 'xls', 'csv'],
+                             accept_multiple_files=True, key=f"game_file_{n}")
+    if files:
+        register_games(files, n)
 
     st.divider()
     st.subheader("🗑️ 登録済みの試合を削除")
