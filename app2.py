@@ -1807,9 +1807,21 @@ def game_pitchers():
 def clean_name(value):
     return " ".join(str(value).split()) if pd.notna(value) else value
 
+def read_game_table(file):
+    """Excel(.xlsx/.xls)とCSVの両方を読み込む。CSVはUTF-8とShift-JISに対応"""
+    if not str(getattr(file, "name", file)).lower().endswith(".csv"):
+        return pd.read_excel(file)
+    data = file.getvalue() if hasattr(file, "getvalue") else open(file, "rb").read()
+    for encoding in ("utf-8-sig", "cp932"):
+        try:
+            return pd.read_csv(io.BytesIO(data), encoding=encoding, low_memory=False)
+        except UnicodeDecodeError:
+            continue
+    raise ValueError("CSVの文字コードを判別できません。UTF-8かShift-JISで保存してください。")
+
 def parse_game_file(file):
     """試合の1球データ(Excel)から自チームの投手の行を取り出す"""
-    raw = pd.read_excel(file)
+    raw = read_game_table(file)
     missing = [c for c in GAME_COLUMNS + ['投手チーム'] if c not in raw.columns]
     if missing:
         raise ValueError("必要な列がありません: " + "、".join(missing))
@@ -2094,7 +2106,7 @@ def render_game_admin():
     if st.session_state.get("game_message"):
         st.success(st.session_state.pop("game_message"))
     n = st.session_state.get("game_upload_no", 0)
-    file = st.file_uploader("試合の1球データ（.xlsx）を選択", type=['xlsx', 'xls'], key=f"game_file_{n}")
+    file = st.file_uploader("試合の1球データ（Excel・CSV）を選択", type=['xlsx', 'xls', 'csv'], key=f"game_file_{n}")
     if file is not None:
         try:
             rows, opponent, stadium = parse_game_file(file)
