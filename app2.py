@@ -1742,327 +1742,435 @@ def render_compare_page():
                 st.info(f"ℹ️ {sel} の回転データがありません。")
 
 
-# --- 左メニュー(☰)構造 ---
-is_admin = st.session_state.get("is_admin", False)
-menu_items = ["🏠 ホーム", "📊 分析フィードバック", "⚖️ 比較分析"]
-if is_admin:
-    menu_items.append("📥 投手データ登録・削除")
-
-with st.sidebar:
-    st.markdown("### ⚾ 投球解析システム")
-    st.caption("管理者ログイン中" if is_admin else "ログイン中")
-    page = st.radio("メニュー", menu_items, key="nav_page", disabled=st.session_state['is_uploading'])
-
-    p_name = None
-    if page == "📊 分析フィードバック":
-        nav_df = visible_df()
-        if not nav_df.empty and 'Player Name' in nav_df.columns:
-            st.divider()
-            names = set(nav_df['Player Name'].dropna().unique())
-            if st.session_state.get("pitch_view_p") and not is_hidden(st.session_state["pitch_view_p"]):
-                names.add(st.session_state["pitch_view_p"])
-            names = sorted(names)
-            if "pitch_view_p" not in st.session_state and my_player() in names:
-                st.session_state["pitch_view_p"] = my_player()
-            p_name = st.selectbox("分析する選手", names, key="pitch_view_p")
-
-    st.divider()
-    if st.button("ログアウト", use_container_width=True, disabled=st.session_state['is_uploading']):
-        st.session_state.clear()
-        st.rerun()
-
-if page != "🏠 ホーム":
-    st.session_state.pop("featured_players", None)  # ホームに戻るたびに選び直す
-
-if page == "🏠 ホーム":
-    render_home_page()
-
-elif page == "⚖️ 比較分析":
-    render_compare_page()
-
 # ==========================================
-# 投手データ登録・削除（管理者のみ）
+# 🏟️ 試合データ
 # ==========================================
-elif page == "📥 投手データ登録・削除" and is_admin:
-    st.header("📝 投手データ管理（登録・削除）")
-    
-    if st.session_state['is_uploading']:
-        st.warning("⏳ **【現在：登録処理中（ロック中）】** データをGitHubへ一括保存しています。完了するまで他の操作や次の選手の選択はできません。")
-    else:
-        st.success("🟢 **【現在：登録可能】** 次の選手やファイルの選択が可能です。「一括登録する」ボタンを押してデータを登録してください。")
+GITHUB_GAME_FILE_PATH = "data/game_data.xlsx"
+OUR_TEAM = "トヨタ"
+GAME_TYPES = ["OP戦", "公式戦"]
+RESPONSIBLE_COLS = ['責任投手1', '責任投手2', '責任投手3', '責任投手4']
+GAME_COLUMNS = ['日付', '投手名', '投手投げ手左右', '登板順', '打者名', '打者打席左右', '打者チーム', '走者状況', 'アウトカウント',
+                'ボールカウント', 'ストライクカウント', '球種', '球速', '投球コース', 'ストライクゾーン', '投球結果', '初球', '結果球',
+                '打球性質', '打席結果', '打球方向', '得点数', '自責点', '投球後アウトカウント', '暴投有無',
+                '投球位置x座標', '投球位置y座標', '打球位置x座標', '打球位置y座標'] + RESPONSIBLE_COLS
+ZONE_MIN, ZONE_MAX = 64.0, 236.0  # 投球位置座標でのストライクゾーンの端
 
-    op_mode = st.radio(
-        "行う操作を選択してください",
-        ["📥 新規データの追加登録", "🗑️ 登録済みデータの選択削除"],
-        horizontal=True,
-        key="pitch_manage_op_mode",
-        disabled=st.session_state['is_uploading']
-    )
-    
-    st.divider()
+GAME_PITCH_MAP = {"ストレート": "Fastball", "カーブ": "Curveball", "スライダー": "Slider", "スイーパー": "Sweeper", "カットボール": "Cutter",
+                  "フォーク": "Splitter", "スプリット": "Splitter", "チェンジアップ": "Changeup", "ツーシーム": "2seam", "シンカー": "2seam"}
 
-    if op_mode == "📥 新規データの追加登録":
-        st.subheader("📥 投球データの複数ファイル一括アップロード")
-        
-        col_reg1, col_reg2 = st.columns(2)
-        with col_reg1:
-            target_player = st.selectbox(
-                "対象の選手を選択", 
-                sorted(VISIBLE_PLAYERS), 
-                key="pitch_reg_p",
-                disabled=st.session_state['is_uploading']
-            )
-        with col_reg2:
-            data_type = st.radio(
-                "練習種別（試合区別）", 
-                ["ブルペン", "シートBT"], 
-                horizontal=True, 
-                key="pitch_reg_type",
-                disabled=st.session_state['is_uploading']
-            )
-        
-        st.info("📌 計測機器はファイル名で判別します。ファイル名に「トラックマン」か「ラプソード」を入れてください。（例: 26.12.23_トラックマン.csv）")
-        
-        uploaded_files = st.file_uploader(
-            "投球データファイルを複数選択してアップロード (.csv / .xlsx)", 
-            type=['csv', 'xlsx', 'xls'], 
-            accept_multiple_files=True, 
-            key="pitch_file_uploader",
-            disabled=st.session_state['is_uploading']
-        )
-        
-        if uploaded_files:
-            st.info(f"📁 選択されたファイル数: {len(uploaded_files)}件（ファイル名から日付を自動判別します）")
-            
-            preview_data = []
-            for f in uploaded_files:
-                parsed_date = extract_date_from_filename(f.name)
-                preview_data.append({"ファイル名": f.name, "自動判別された日付": parsed_date, "計測機器": detect_device(f.name) or "❌ 判別できません"})
-            st.dataframe(pd.DataFrame(preview_data), use_container_width=True)
-            unknown = [f.name for f in uploaded_files if detect_device(f.name) is None]
-            if unknown:
-                st.error("ファイル名に「トラックマン」か「ラプソード」のどちらか一方を入れてから選び直してください: " + "、".join(unknown))
-            
-            if st.button("🚀 投球データを一括登録する", key="btn_save_pitch", disabled=st.session_state['is_uploading'] or bool(unknown), type="primary", use_container_width=True):
-                st.session_state['is_uploading'] = True
-                st.rerun()
+def load_game_data():
+    """試合データを読み込む。未登録なら空、通信エラーなら例外(上書き消去を防ぐ)"""
+    headers = {"Authorization": f"token {GITHUB_TOKEN}"}
+    res = requests.get(f"https://api.github.com/repos/{GITHUB_REPO}/contents/{GITHUB_GAME_FILE_PATH}", headers=headers, timeout=15)
+    if res.status_code == 404:
+        return pd.DataFrame()
+    if res.status_code != 200:
+        raise RuntimeError(f"試合データを読み込めませんでした（{res.status_code}）")
+    file_res = requests.get(res.json()["download_url"], timeout=30)
+    if file_res.status_code != 200:
+        raise RuntimeError(f"試合データを読み込めませんでした（{file_res.status_code}）")
+    return pd.read_excel(io.BytesIO(file_res.content))
 
-        if st.session_state['is_uploading'] and uploaded_files:
-            progress_bar = st.progress(0)
-            status_text = st.empty()
-            
-            try:
-                total_files = len(uploaded_files)
-                latest_db = load_data_from_github(GITHUB_PITCH_FILE_PATH)
-                updated_db = latest_db.copy() if not latest_db.empty else pd.DataFrame()
-                
-                success_count = 0
-                new_frames = []
-                replace_keys = set()
-                for idx, uploaded_file in enumerate(uploaded_files):
-                    file_name = uploaded_file.name
-                    target_date_str = extract_date_from_filename(file_name)
-                    data_source = detect_device(file_name)
-                    if data_source is None:
-                        raise ValueError(f"計測機器を判別できません: {file_name}")
-                    status_text.text(f"⏳ 処理中 ({idx+1}/{total_files}): {file_name} (日付: {target_date_str}) を処理しています...")
-                    
-                    file_ext = os.path.splitext(file_name)[-1].lower()
-                    if file_ext == '.csv':
-                        bytes_data = uploaded_file.getvalue()
-                        try:
-                            text_data = bytes_data.decode('utf-8')
-                        except UnicodeDecodeError:
-                            text_data = bytes_data.decode('shift-jis', errors='ignore')
-                            
-                        lines = text_data.splitlines()
-                        skip = 0
-                        for line_idx, line in enumerate(lines):
-                            if ('"No"' in line) or ('"Pitch Type"' in line) or ('PitchNo' in line):
-                                skip = line_idx
-                                break
-                                
-                        new_df = pd.read_csv(io.StringIO(text_data), skiprows=skip)
-                    else:
-                        temp_df = pd.read_excel(uploaded_file, nrows=15, header=None)
-                        skip = 0
-                        for line_idx, row in temp_df.iterrows():
-                            row_str = str(row.values)
-                            if 'No' in row_str or 'PitchType' in row_str or 'PitchNo' in row_str:
-                                skip = line_idx
-                                break
-                        uploaded_file.seek(0)
-                        new_df = pd.read_excel(uploaded_file, skiprows=skip)
-                        
-                    new_df = new_df.rename(columns=COLUMN_MAP)
-                    new_df['Player Name'] = target_player
-                    new_df['Date'] = target_date_str
-                    new_df['Data Type'] = data_type
-                    new_df['Data Source'] = data_source
-                    
-                    new_df = standardize_pitch_types(new_df)
-                    new_df = ensure_batter_side_column(new_df)
-                    
-                    cols_to_num = ['Spin Rate', 'Spin Efficiency', 'VB', 'HB', 'Velocity', 'RelHeight', 'RelSide', 'Extension', 'VertRelAngle']
-                    for c in cols_to_num:
-                        if c in new_df.columns:
-                            new_df[c] = pd.to_numeric(new_df[c].astype(str).str.replace('%', ''), errors='coerce')
-                    
-                    new_frames.append(new_df)
-                    replace_keys.add((target_date_str, "Rapsodo" in data_source))
-                        
-                    success_count += 1
-                    progress_bar.progress((idx + 1) / total_files)
-                
-                # 同じ選手・日付・種別・計測機器の登録済みデータだけを差し替える
-                if not updated_db.empty and all(col in updated_db.columns for col in ['Player Name', 'Date', 'Data Type']):
-                    sources = updated_db['Data Source'] if 'Data Source' in updated_db.columns else pd.Series("", index=updated_db.index)
-                    keys = zip(updated_db['Date'].astype(str).str[:10], sources.astype(str).str.contains("Rapsodo"))
-                    same = pd.Series([k in replace_keys for k in keys], index=updated_db.index)
-                    updated_db = updated_db[~(same & (updated_db['Player Name'] == target_player) & (updated_db['Data Type'] == data_type))]
-                updated_db = pd.concat([updated_db] + new_frames, ignore_index=True)
-                
-                status_text.text("💾 GitHubへデータを同期保存中...")
-                success, message = save_to_github_direct(updated_db, GITHUB_PITCH_FILE_PATH, f"Batch add pitch data for {target_player}")
-                
-                if success:
-                    st.success(f"🎉 すべてのファイル ({success_count}件) の登録が正常に完了しました！次の選手を選択できるようになりました。")
-                    st.balloons()
-                else:
-                    st.error(f"❌ GitHubへの保存に失敗しました: {message}")
-                    
-            except Exception as e:
-                st.error(f"❌ 処理中にエラーが発生しました: {e}")
-            finally:
-                st.session_state['is_uploading'] = False
-                time.sleep(1.5)
-                st.rerun()
-    else:
-        st.subheader("🗑️ 登録済みデータの選択・完全削除")
-        
-        db_df = load_data_from_github(GITHUB_PITCH_FILE_PATH)
-        db_df = standardize_pitch_types(db_df)
-        
-        if db_df.empty:
-            st.warning("現在、データベースに登録済みのデータが見つかりません。")
+def save_game_data(df, message):
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{GITHUB_GAME_FILE_PATH}"
+    headers = {"Authorization": f"token {GITHUB_TOKEN}"}
+    res = requests.get(url, headers=headers, timeout=15)
+    if res.status_code not in (200, 404):
+        return False, f"GitHubに接続できませんでした（{res.status_code}）"
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine='xlsxwriter') as writer:
+        df.to_excel(writer, index=False)
+    payload = {"message": message, "content": base64.b64encode(output.getvalue()).decode("utf-8")}
+    if res.status_code == 200:
+        payload["sha"] = res.json().get("sha")
+    put = requests.put(url, headers=headers, json=payload, timeout=60)
+    if put.status_code in (200, 201):
+        st.session_state['game_df'] = df
+        return True, "成功"
+    return False, put.json().get("message", "GitHubへの保存に失敗しました。")
+
+def game_df():
+    if 'game_df' not in st.session_state:
+        try:
+            st.session_state['game_df'] = load_game_data()
+        except Exception as e:
+            st.warning(f"⚠️ {e}")
+            return pd.DataFrame()
+    return st.session_state['game_df']
+
+def game_pitchers():
+    df = game_df()
+    if df.empty:
+        return []
+    return sorted(n for n in df['投手名'].dropna().unique() if not is_hidden(n))
+
+def clean_name(value):
+    return " ".join(str(value).split()) if pd.notna(value) else value
+
+def parse_game_file(file):
+    """試合の1球データ(Excel)から自チームの投手の行を取り出す"""
+    raw = pd.read_excel(file)
+    missing = [c for c in GAME_COLUMNS + ['投手チーム'] if c not in raw.columns]
+    if missing:
+        raise ValueError("必要な列がありません: " + "、".join(missing))
+    ours = raw[raw['投手チーム'].astype(str).str.contains(OUR_TEAM)].copy()
+    if ours.empty:
+        raise ValueError(f"「投手チーム」が{OUR_TEAM}の行がありません。")
+    opponent = str(ours['打者チーム'].dropna().mode().iloc[0])
+    ours = ours[GAME_COLUMNS].copy()
+    for c in ['投手名'] + RESPONSIBLE_COLS:
+        ours[c] = ours[c].map(clean_name)
+    ours['球種'] = ours['球種'].replace(GAME_PITCH_MAP)
+    ours.loc[ours['投手名'].astype(str).str.contains("加藤") & (ours['球種'] == "Slider"), '球種'] = "Sweeper"
+    ours['日付'] = pd.to_datetime(ours['日付']).dt.strftime('%Y-%m-%d')
+    stadium = str(raw['球場'].dropna().iloc[0]) if '球場' in raw.columns and raw['球場'].notna().any() else ""
+    return ours, opponent, stadium
+
+# ---------- 成績の計算 ----------
+def add_game_flags(df):
+    """1球ごとの判定列を追加する"""
+    d = df.copy()
+    result = d['打席結果'].fillna("").astype(str)
+    call = d['投球結果'].fillna("").astype(str)
+    d['is_pitch'] = d['球種'].notna() | (call != "") | (result != "")
+    d['PA'] = result != ""
+    d['BB'] = result.str.contains("四球|敬遠|故意四")
+    d['HBP'] = result.str.contains("死球")
+    d['SO'] = result.str.contains("三振|振逃|振り逃げ")
+    d['HR'] = result.str.contains("本")
+    d['H2'] = result.str.endswith(("２", "2", "二塁打"))
+    d['H3'] = result.str.endswith(("３", "3", "三塁打"))
+    d['H'] = d['HR'] | d['H2'] | d['H3'] | result.str.endswith("安")
+    d['AB'] = d['PA'] & ~d['BB'] & ~d['HBP'] & ~result.str.contains("犠|打撃妨害")
+    d['TB'] = d['H'].astype(int) + d['H2'].astype(int) + 2 * d['H3'].astype(int) + 3 * d['HR'].astype(int)
+    d['called'] = call == "見送り"
+    d['whiff'] = call == "空振り"
+    d['inplay'] = d['is_pitch'] & (call == "") & d['PA'] & ~d['BB'] & ~d['HBP']
+    d['swing'] = d['whiff'] | (call == "ファウル") | d['inplay']
+    d['strike'] = d['swing'] | d['called']
+    d['in_zone'] = d['ストライクゾーン'] == 1
+    d['outs'] = (d['投球後アウトカウント'] - d['アウトカウント']).clip(lower=0).fillna(0)
+    return d
+
+def charged_runs(games, name):
+    """失点・自責点は「責任投手」に付ける(前の投手が出した走者の生還を含む)"""
+    runs = earned = 0
+    for _, r in games[(games['得点数'] > 0)].iterrows():
+        owners = [r[c] for c in RESPONSIBLE_COLS if pd.notna(r[c])] or [r['投手名']] * int(r['得点数'])
+        runs += owners.count(name)
+        earned += owners[:int(r['自責点'] if pd.notna(r['自責点']) else 0)].count(name)
+    return runs, earned
+
+def ratio(a, b, scale=1.0):
+    return a / b * scale if b else np.nan
+
+def game_stats(games, name, mask=None):
+    """games=対象試合の全行。maskを指定すると状況別(登板や失点の項目は出さない)"""
+    own = games[games['投手名'] == name]
+    if own.empty:
+        return None
+    d = add_game_flags(own)
+    filtered = mask is not None
+    if filtered:
+        d = d[mask.reindex(own.index, fill_value=False)]
+    p = d[d['is_pitch']]
+    pa, ab, hits, tb = int(d['PA'].sum()), int(d['AB'].sum()), int(d['H'].sum()), int(d['TB'].sum())
+    bb, hbp, so, hr = int(d['BB'].sum()), int(d['HBP'].sum()), int(d['SO'].sum()), int(d['HR'].sum())
+    count = list(zip(p['ボールカウント'], p['ストライクカウント']))
+    not_first = [c for c in count if c != (0, 0)]
+    first = p[p['初球'] == 1]
+    out_zone = p[~p['in_zone']]
+    s = {"球数": len(p), "打者数": pa, "打数": ab, "被安打": hits, "被本塁打": hr, "四球": bb, "死球": hbp, "三振数": so,
+         "暴投": int(d['暴投有無'].fillna(0).sum()),
+         "ストライク率": ratio(p['strike'].sum(), len(p), 100),
+         "有利カウント%": ratio(sum(c in [(0, 1), (1, 1), (0, 2), (1, 2), (2, 2)] for c in not_first), len(not_first), 100),
+         "不利カウント%": ratio(sum(c in [(2, 0), (3, 0), (3, 1)] for c in not_first), len(not_first), 100),
+         "初球ストライクゾーン投球率": ratio(first['in_zone'].sum(), len(first), 100),
+         "被打率": ratio(hits, ab), "被長打率": ratio(tb, ab),
+         "K%": ratio(so, pa, 100), "BB%": ratio(bb, pa, 100),
+         "見逃し率": ratio(p['called'].sum(), len(p), 100), "空振り率": ratio(p['whiff'].sum(), len(p), 100),
+         "CSW%": ratio(p['called'].sum() + p['whiff'].sum(), len(p), 100),
+         "Whiff%": ratio(p['whiff'].sum(), p['swing'].sum(), 100),
+         "BZスイング%": ratio(out_zone['swing'].sum(), len(out_zone), 100),
+         "BZ空振り率": ratio(out_zone['whiff'].sum(), out_zone['swing'].sum(), 100)}
+    if not filtered:
+        appearances = own.groupby('GameID').agg(order=('登板順', 'min'), result=('勝敗', 'first'))
+        wins, losses = int((appearances['result'] == "勝").sum()), int((appearances['result'] == "敗").sum())
+        outs = int(d['outs'].sum())
+        runs, earned = charged_runs(games, name)
+        runners = hits + bb + hbp
+        lob = ratio(runners - runs, runners - 1.4 * hr, 100) if runners - 1.4 * hr > 0 else np.nan
+        s.update({"登板数": len(appearances), "先発数": int((appearances['order'] == 1).sum()),
+                  "中継ぎ数": int((appearances['order'] != 1).sum()), "勝利数": wins, "勝率": ratio(wins, wins + losses),
+                  "投球イニング": f"{outs // 3}.{outs % 3}", "失点": runs, "自責点": earned,
+                  "防御率": ratio(earned, outs, 27), "LOB%": np.nan if pd.isna(lob) else float(np.clip(lob, 0, 100))})
+    return s
+
+def format_stat(item, value):
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return "–"
+    if isinstance(value, str):
+        return value
+    if item in ("被打率", "被長打率", "勝率"):
+        text = f"{value:.3f}"
+        return text[1:] if text.startswith("0.") else text
+    if item == "防御率":
+        return f"{value:.2f}"
+    if item.endswith("%") or item.endswith("率"):
+        return f"{value:.1f}%"
+    return f"{int(value)}"
+
+# ---------- 表示 ----------
+def render_game_panel(name):
+    """能力図の左に出す試合成績"""
+    games = game_df()
+    stats = game_stats(games, name) if not games.empty else None
+    items = ["登板数", "先発数", "中継ぎ数", "投球イニング", "球数", "打者数", "被打率", "被長打率", "防御率", "勝率"]
+    rows = "".join(f'<div style="display:flex;justify-content:space-between;align-items:baseline;padding:6px 0;border-bottom:1px solid rgba(143,180,255,.18)">'
+                   f'<span style="font-size:13px;color:#a9c4f5">{i}</span><b style="font-size:21px">{format_stat(i, stats.get(i)) if stats else "–"}</b></div>' for i in items)
+    note = "登録した全試合の通算" if stats else "試合データがありません"
+    st.markdown(f'<div style="background:#0b1730;color:#fff;border-radius:16px;padding:14px 18px">'
+                f'<div style="font-size:11px;color:#8fb4ff">GAME STATS</div><div style="font-weight:800;margin-bottom:4px">試合成績</div>{rows}'
+                f'<div style="font-size:11px;opacity:.6;margin-top:8px">{note}</div></div>', unsafe_allow_html=True)
+
+def situation_filters(own):
+    """詳細状況選択。戻り値は(条件に合う行, 絞り込み中かどうか)"""
+    with st.expander("🔎 詳細状況選択", expanded=True):
+        c1, c2, c3, c4, c5 = st.columns(5)
+        runner_map = {"すべて": None, "走者なし": [0], "走者あり": "any", "得点圏": "scoring", "一塁": [100], "二塁": [20], "三塁": [3],
+                      "一・二塁": [120], "一・三塁": [103], "二・三塁": [23], "満塁": [123]}
+        runner = c1.selectbox("走者状況", list(runner_map), key="game_f_runner")
+        out = c2.selectbox("アウトカウント", ["すべて", "0アウト", "1アウト", "2アウト"], key="game_f_out")
+        side = c3.selectbox("打者", ["すべて", "対右打者", "対左打者"], key="game_f_side")
+        pitch = c4.selectbox("球種", ["すべて"] + sort_pitch_types(own['球種'].dropna().tolist()), key="game_f_pitch")
+        course = c5.selectbox("コース", ["すべて", "ストライクゾーン", "ボールゾーン", "内角", "真ん中（内外）", "外角", "高め", "真ん中（高さ）", "低め"], key="game_f_course")
+
+    mask = pd.Series(True, index=own.index)
+    state = own['走者状況'].fillna(0).astype(int)
+    if runner_map[runner] == "any":
+        mask &= state != 0
+    elif runner_map[runner] == "scoring":
+        mask &= state.isin([20, 3, 120, 103, 23, 123])
+    elif runner_map[runner] is not None:
+        mask &= state.isin(runner_map[runner])
+    if out != "すべて":
+        mask &= own['アウトカウント'] == int(out[0])
+    if side != "すべて":
+        mask &= own['打者打席左右'] == side[1]
+    if pitch != "すべて":
+        mask &= own['球種'] == pitch
+    if course != "すべて":
+        x, y = own['投球位置x座標'], own['投球位置y座標']
+        third = (ZONE_MAX - ZONE_MIN) / 3
+        low_cut, high_cut = ZONE_MIN + third, ZONE_MAX - third
+        # 座標は投手目線。右打者の内角はxが大きい側、左打者は小さい側
+        inside = np.where(own['打者打席左右'] == "右", x, 2 * 150 - x)
+        inside = pd.Series(inside, index=own.index)
+        mask &= {"ストライクゾーン": own['ストライクゾーン'] == 1, "ボールゾーン": own['ストライクゾーン'] == 0,
+                 "内角": inside > high_cut, "真ん中（内外）": inside.between(low_cut, high_cut), "外角": inside < low_cut,
+                 "高め": y > high_cut, "真ん中（高さ）": y.between(low_cut, high_cut), "低め": y < low_cut}[course]
+    active = any(v != "すべて" for v in (runner, out, side, pitch, course))
+    return mask, active
+
+def location_figure(pitches, catcher_view, is_right):
+    fig = go.Figure()
+    flip = (lambda x: 300 - x) if catcher_view else (lambda x: x)
+    fig.add_shape(type="rect", x0=ZONE_MIN, x1=ZONE_MAX, y0=ZONE_MIN, y1=ZONE_MAX, line=dict(color="#14213d", width=3), fillcolor="#ffffff", layer="below")
+    for i in (1, 2):
+        v = ZONE_MIN + (ZONE_MAX - ZONE_MIN) * i / 3
+        fig.add_shape(type="line", x0=v, x1=v, y0=ZONE_MIN, y1=ZONE_MAX, line=dict(color="#9aa6bd", width=1, dash="dot"), layer="below")
+        fig.add_shape(type="line", x0=ZONE_MIN, x1=ZONE_MAX, y0=v, y1=v, line=dict(color="#9aa6bd", width=1, dash="dot"), layer="below")
+    fig.add_shape(type="path", path="M 150,-28 L 200,-16 L 200,-6 L 100,-6 L 100,-16 Z" if catcher_view else "M 100,-28 L 200,-28 L 200,-18 L 150,-6 L 100,-18 Z",
+                  line=dict(color="#14213d", width=2), fillcolor="white")
+    for pt in sort_pitch_types(pitches['球種'].dropna().tolist()):
+        g = pitches[pitches['球種'] == pt]
+        hover = [f"{pt} {'' if pd.isna(v) or v == 0 else f'{v:.0f}km/h'}<br>{b:.0f}B{s:.0f}S {o:.0f}アウト<br>{r if pd.notna(r) else c if pd.notna(c) else ''}"
+                 for v, b, s, o, r, c in zip(g['球速'], g['ボールカウント'], g['ストライクカウント'], g['アウトカウント'], g['打席結果'], g['投球結果'])]
+        add_glow_points(fig, flip(g['投球位置x座標']), g['投球位置y座標'], get_pitch_symbol(pt, is_right), get_pitch_color(pt), pt, size=12, hovertext=hover)
+    fig.update_layout(height=560, margin=dict(l=10, r=10, t=10, b=10), paper_bgcolor=SKY_COLOR, plot_bgcolor=SKY_COLOR,
+                      legend=dict(orientation='h', yanchor='top', y=-0.02, xanchor='center', x=0.5))
+    fig.update_xaxes(range=[-5, 305], visible=False, constrain='domain')
+    fig.update_yaxes(range=[-40, 315], visible=False, scaleanchor="x", scaleratio=1, constrain='domain')
+    return fig
+
+def spray_figure(balls, is_right):
+    """打球位置: x=一塁線方向, y=三塁線方向(本塁が原点)なので45度回して表示"""
+    fig = go.Figure()
+    rot = lambda x, y: ((x - y) / np.sqrt(2), (x + y) / np.sqrt(2))
+    angle = np.linspace(0, np.pi / 2, 60)
+    radius = 270 + 60 * np.sin(2 * angle)  # 両翼270 中堅330
+    fx, fy = rot(radius * np.cos(angle), radius * np.sin(angle))
+
+    def area(xs, ys, fill, line="white"):
+        fig.add_trace(go.Scatter(x=xs, y=ys, mode='lines', fill='toself', fillcolor=fill, line=dict(color=line, width=2),
+                                 showlegend=False, hoverinfo='skip'))
+
+    area(np.r_[0, fx, 0], np.r_[0, fy, 0], "#4e9a51")
+    dirt = np.linspace(0, np.pi / 2, 40)
+    area(*[np.r_[0, v, 0] for v in rot(135 * np.cos(dirt), 135 * np.sin(dirt))], "#c8955f")
+    area(*rot(np.array([8, 80, 80, 8, 8]), np.array([8, 8, 80, 80, 8])), "#5fae60")
+    for bx, by in ((80, 0), (80, 80), (0, 80), (0, 0)):
+        px_, py_ = rot(bx, by)
+        fig.add_trace(go.Scatter(x=[px_], y=[py_], mode='markers', marker=dict(size=11, symbol='diamond', color='white'), showlegend=False, hoverinfo='skip'))
+
+    hits = add_game_flags(balls)['H'] if not balls.empty else pd.Series(dtype=bool)
+    for pt in sort_pitch_types(balls['球種'].dropna().tolist()):
+        g = balls[balls['球種'] == pt]
+        xs, ys = rot(g['打球位置x座標'].astype(float), g['打球位置y座標'].astype(float))
+        symbol = get_pitch_symbol(pt, is_right)
+        is_hit = hits.loc[g.index]
+        fig.add_trace(go.Scatter(
+            x=xs, y=ys, mode='markers', name=pt,
+            hovertext=[f"{pt}<br>{r}<br>{k if pd.notna(k) else ''}" for r, k in zip(g['打席結果'], g['打球性質'])], hoverinfo='text',
+            marker=dict(size=[18 if h else 13 for h in is_hit], symbol=symbol, color=get_pitch_color(pt),
+                        line=dict(width=[3 if h else 1 for h in is_hit], color=['#ffffff' if h else '#14213d' for h in is_hit]))))
+    fig.update_layout(height=560, margin=dict(l=10, r=10, t=10, b=10), paper_bgcolor=SKY_COLOR, plot_bgcolor=SKY_COLOR,
+                      legend=dict(orientation='h', yanchor='top', y=-0.02, xanchor='center', x=0.5))
+    fig.update_xaxes(range=[-240, 240], visible=False, constrain='domain')
+    fig.update_yaxes(range=[-55, 345], visible=False, scaleanchor="x", scaleratio=1, constrain='domain')
+    return fig
+
+def render_stats_tables(columns):
+    """columns = {列名: 成績dict}"""
+    groups = [("登板・結果", ["登板数", "先発数", "中継ぎ数", "勝利数", "勝率", "投球イニング", "失点", "自責点", "防御率", "LOB%", "暴投"]),
+              ("打者との対戦", ["球数", "打者数", "打数", "被安打", "被本塁打", "四球", "死球", "三振数", "被打率", "K%", "BB%"]),
+              ("投球内容", ["ストライク率", "有利カウント%", "不利カウント%", "初球ストライクゾーン投球率", "見逃し率", "空振り率", "CSW%", "Whiff%", "BZスイング%", "BZ空振り率"])]
+    for col, (title, items) in zip(st.columns(3), groups):
+        head = f"<th>{title}</th>" + "".join(f"<th>{c}</th>" for c in columns)
+        body = "".join("<tr><td style='text-align:left;font-weight:700'>" + item + "</td>"
+                       + "".join(f"<td>{format_stat(item, s.get(item)) if s else '–'}</td>" for s in columns.values()) + "</tr>" for item in items)
+        col.markdown(f'<div class="tbl-wrap"><table class="stat"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>', unsafe_allow_html=True)
+
+def render_game_detail(name):
+    """試合詳細成績タブ"""
+    games = game_df()
+    if games.empty or name not in set(games['投手名']):
+        st.info("ℹ️ この投手の試合データは、まだ登録されていません。")
+        return
+    games = games.reset_index(drop=True)
+    c1, c2 = st.columns(2)
+    game_type = c1.radio("試合種別", ["すべて"] + GAME_TYPES, horizontal=True, key="game_f_type")
+    catcher_view = c2.radio("投球位置の視点", ["投手目線", "捕手目線"], horizontal=True, key="game_f_view") == "捕手目線"
+
+    own = games[games['投手名'] == name]
+    mask, active = situation_filters(own)
+    selected = own if game_type == "すべて" else own[own['試合種別'] == game_type]
+    shown = games.loc[selected.index][mask.loc[selected.index]]
+    is_right = PLAYER_HANDS.get(name, "右") == "右"
+
+    left, right = st.columns(2)
+    with left:
+        st.write("▼ 投球位置（形＝球種）")
+        located = shown.dropna(subset=['球種', '投球位置x座標', '投球位置y座標'])
+        show_chart(location_figure(located, catcher_view, is_right), "game_location")
+    with right:
+        st.write("▼ 結果球の打球方向（大きい白縁＝安打）")
+        balls = shown[shown['打席結果'].notna()].dropna(subset=['球種', '打球位置x座標', '打球位置y座標'])
+        show_chart(spray_figure(balls, is_right), "game_spray")
+
+    st.subheader("📋 試合成績詳細表")
+    columns = {}
+    for label, kind in (("OP戦", "OP戦"), ("公式戦", "公式戦"), ("合計", None)):
+        if game_type != "すべて" and label != game_type:
+            continue
+        subset = games if kind is None else games[games['試合種別'] == kind]
+        columns[label] = game_stats(subset, name, mask=mask if active else None)
+    render_stats_tables(columns)
+    if active:
+        st.caption("詳細状況で絞り込んでいる間は、登板数・勝敗・イニング・失点・防御率・LOB%は「–」になります（状況ごとに分けられないため）。")
+    with st.expander("計算方法"):
+        st.markdown("""
+- 防御率は9回換算。失点・自責点は「責任投手」に付けます。勝率＝勝利÷(勝利＋敗戦)
+- ストライク率＝(見逃し・空振り・ファウル・打球)÷球数
+- 有利／不利カウント%の分母は、初球(0B0S)を除く全投球
+- 空振り率・見逃し率・CSW%の分母は球数、Whiff%の分母はスイング数
+- BZスイング%＝ボールゾーンのスイング÷ボールゾーンの球数、BZ空振り率＝ボールゾーンの空振り÷ボールゾーンのスイング
+- K%・BB%の分母は打者数（BBに死球は含みません）。LOB%＝(安打＋四球＋死球−失点)÷(安打＋四球＋死球−1.4×本塁打)
+""")
+
+def render_game_admin():
+    """管理者: 試合データの登録・削除"""
+    st.subheader("🏟️ 試合データの登録")
+    if st.session_state.get("game_message"):
+        st.success(st.session_state.pop("game_message"))
+    n = st.session_state.get("game_upload_no", 0)
+    file = st.file_uploader("試合の1球データ（.xlsx）を選択", type=['xlsx', 'xls'], key=f"game_file_{n}")
+    if file is not None:
+        try:
+            rows, opponent, stadium = parse_game_file(file)
+        except Exception as e:
+            st.error(f"❌ ファイルを読み込めません: {e}")
         else:
-            db_df['Date'] = db_df['Date'].astype(str)
-            if 'Data Source' not in db_df.columns:
-                db_df['Data Source'] = "標準"
-            else:
-                db_df['Data Source'] = db_df['Data Source'].fillna("標準")
-                
-            registered_players = sorted(n for n in db_df['Player Name'].dropna().unique().tolist() if not is_hidden(n))
-            
-            del_selected_player = st.selectbox("1. 削除対象の選手を選択してください", registered_players, key="del_p_select")
-            player_records = db_df[db_df['Player Name'] == del_selected_player]
-            
-            group_keys = ['Date', 'Data Type', 'Data Source']
-            sessions = player_records.groupby(group_keys).size().reset_index(name='投球数')
-            
-            if sessions.empty:
-                st.info(f"ℹ️ {del_selected_player} の登録データはありません。")
-            else:
-                session_options = []
-                for idx, r in sessions.iterrows():
-                    session_options.append(f"{r['Date']} | {r['Data Type']} | {r['Data Source']} ({r['投球数']}球)")
-                
-                del_selected_session = st.selectbox("2. 削除するデータ項目を選択してください", session_options, key="del_s_select")
-                
-                sel_idx = session_options.index(del_selected_session)
-                target_session = sessions.iloc[sel_idx]
-                
-                s_date = target_session['Date']
-                s_type = target_session['Data Type']
-                s_source = target_session['Data Source']
-                
-                delete_target_mask = (
-                    (db_df['Player Name'] == del_selected_player) & 
-                    (db_df['Date'] == s_date) & 
-                    (db_df['Data Type'] == s_type) & 
-                    (db_df['Data Source'] == s_source)
-                )
-                
-                target_df = db_df[delete_target_mask]
-                
-                st.markdown("---")
-                st.subheader("🎯 削除の細かさを指定")
-                
-                del_scope = st.radio(
-                    "削除の範囲を選択してください",
-                    ["選択したセッションの全データを一括削除", "指定した球種のみ削除", "特定の球を複数選んで削除 (複数選択可)"],
-                    key="del_scope_option"
-                )
-                
-                final_delete_mask = delete_target_mask.copy()
-                
-                if del_scope == "選択したセッションの全データを一括削除":
-                    st.error(f"🚨 **削除内容確認**: 【{del_selected_player}】 の **{s_date} ({s_type} / {s_source})** 全 {len(target_df)} 件を削除します。")
-                
-                elif del_scope == "指定した球種のみ削除":
-                    if 'Pitch Type' in target_df.columns:
-                        avail_types = sort_pitch_types(target_df['Pitch Type'].dropna().unique().tolist())
-                        sel_pt = st.selectbox("削除したい球種を選択", avail_types, key="del_pt_select")
-                        
-                        final_delete_mask = delete_target_mask & (db_df['Pitch Type'] == sel_pt)
-                        del_cnt = len(db_df[final_delete_mask])
-                        st.error(f"🚨 **削除内容確認**: 【{del_selected_player}】 の **{s_date} ({s_type})** から **球種: {sel_pt}** ({del_cnt}件) を削除します。")
-                    else:
-                        st.warning("球種データが見つからないため一括削除を行います。")
-                elif del_scope == "特定の球を複数選んで削除 (複数選択可)":
-                    preview_df = target_df.reset_index()
-                    
-                    row_options = preview_df['index'].tolist()
-                    def format_row(row_idx):
-                        r = preview_df[preview_df['index'] == row_idx].iloc[0]
-                        pt = r['Pitch Type'] if 'Pitch Type' in r and pd.notna(r['Pitch Type']) else '不明'
-                        vel = f"{r['Velocity']} km/h" if 'Velocity' in r and pd.notna(r['Velocity']) else ''
-                        return f"ID:{row_idx} - 球種:{pt} {vel}"
-                    selected_row_indices = st.multiselect(
-                        "削除したい球（1球または複数球）を選択してください",
-                        options=row_options,
-                        format_func=format_row,
-                        key="del_rows_multiselect"
-                    )
-                    
-                    if selected_row_indices:
-                        final_delete_mask = db_df.index.isin(selected_row_indices)
-                        st.error(f"🚨 **削除内容確認**: 選択された {len(selected_row_indices)} 件の投球データを削除します。")
-                    else:
-                        final_delete_mask = pd.Series(False, index=db_df.index)
-                        st.info("💡 上記の選択ボックスから削除したい球を選択してください。")
-                st.markdown("---")
-                st.write("▼ 削除対象となるデータのプレビュー")
-                st.dataframe(db_df[final_delete_mask][['Player Name', 'Date', 'Data Type', 'Pitch Type', 'Velocity']].head(10), use_container_width=True)
-                
-                confirm_check = st.checkbox("上記データを削除することを確認しました", key="del_final_check")
-                
-                if st.button("🚨 このデータを完全に削除する", key="btn_execute_delete", disabled=(not confirm_check or not final_delete_mask.any()), type="primary", use_container_width=True):
-                    with st.spinner("GitHub上のデータベースから削除を実行中..."):
-                        try:
-                            cleaned_db = db_df[~final_delete_mask]
-                            success, msg = save_to_github_direct(cleaned_db, GITHUB_PITCH_FILE_PATH, f"Delete pitch data: {del_selected_player}")
-                            
-                            if success:
-                                st.success("🎉 データの削除が正常に完了しました！")
-                                time.sleep(1)
-                                st.rerun()
-                            else:
-                                st.error(f"❌ 削除データの失敗: {msg}")
-                        except Exception as ex:
-                            st.error(f"❌ 削除処理エラー: {ex}")
+            date_str = rows['日付'].iloc[0]
+            pitchers = list(dict.fromkeys(rows['投手名'].dropna()))
+            st.info(f"📅 {date_str} ｜ 対戦相手：{opponent} ｜ 投手：{'、'.join(pitchers)}")
+            c1, c2 = st.columns(2)
+            game_type = c1.radio("試合種別", GAME_TYPES, index=1 if "公式" in stadium else 0, horizontal=True, key=f"game_type_{n}")
+            number = c2.number_input("同じ日・同じ相手の第何試合か", min_value=1, max_value=3, value=1, key=f"game_no_{n}")
+            c3, c4 = st.columns(2)
+            winner = c3.selectbox("勝ち投手（いなければ「なし」）", ["なし"] + pitchers, key=f"game_win_{n}")
+            loser = c4.selectbox("負け投手（いなければ「なし」）", ["なし"] + pitchers, key=f"game_lose_{n}")
+            preview = []
+            tmp = rows.assign(GameID="preview", 勝敗="")
+            for p in pitchers:
+                s = game_stats(tmp, p)
+                preview.append({"投手": p, "投球回": s["投球イニング"], "球数": s["球数"], "打者": s["打者数"], "失点": s["失点"], "自責点": s["自責点"]})
+            st.dataframe(pd.DataFrame(preview), use_container_width=True, hide_index=True)
+            game_id = f"{date_str}|{opponent}|{int(number)}"
+            try:
+                current = load_game_data()
+            except Exception as e:
+                st.error(f"❌ {e}")
+                return
+            exists = not current.empty and game_id in set(current['GameID'])
+            if exists:
+                st.warning("この試合は登録済みです。登録すると上書きします。")
+            if winner != "なし" and winner == loser:
+                st.error("勝ち投手と負け投手が同じです。")
+            elif st.button("🚀 試合データを登録する", type="primary", use_container_width=True, key=f"game_save_{n}"):
+                rows = rows.assign(GameID=game_id, 試合種別=game_type, 対戦相手=opponent,
+                                   勝敗=np.where(rows['投手名'] == winner, "勝", np.where(rows['投手名'] == loser, "敗", "")))
+                if exists:
+                    current = current[current['GameID'] != game_id]
+                with st.spinner("GitHubに保存しています..."):
+                    ok, msg = save_game_data(pd.concat([current, rows], ignore_index=True), f"Add game data {date_str}")
+                if ok:
+                    st.session_state["game_upload_no"] = n + 1
+                    st.session_state["game_message"] = f"🎉 {date_str} {opponent}戦を登録しました。"
+                    st.rerun()
+                else:
+                    st.error(f"❌ {msg}")
 
-# ==========================================
-# 分析フィードバック
-# ==========================================
-elif page == "📊 分析フィードバック":
-    st.markdown(f'<div class="page-banner">📊 投球解析フィードバック ｜ {html.escape(str(p_name or ""))}</div>', unsafe_allow_html=True)
+    st.divider()
+    st.subheader("🗑️ 登録済みの試合を削除")
+    try:
+        current = load_game_data()
+    except Exception as e:
+        st.error(f"❌ {e}")
+        return
+    if current.empty:
+        st.caption("登録されている試合はありません。")
+        return
+    info = current.drop_duplicates('GameID').sort_values('日付')
+    labels = {r['GameID']: f"{r['日付']} {r['対戦相手']}戦（{r['試合種別']}／第{r['GameID'].split('|')[-1]}試合）" for _, r in info.iterrows()}
+    target = st.selectbox("削除する試合", list(labels), format_func=labels.get, key="game_del")
+    sure = st.checkbox("この試合を削除することを確認しました", key="game_del_ok")
+    if st.button("🚨 この試合を削除する", disabled=not sure, key="game_del_btn"):
+        ok, msg = save_game_data(current[current['GameID'] != target], "Delete game data")
+        if ok:
+            st.session_state["game_message"] = "削除しました。"
+            st.rerun()
+        else:
+            st.error(f"❌ {msg}")
+
+def render_tracking_analysis(p_name):
     
     df_all = visible_df()
     df_all = standardize_pitch_types(df_all)
     df_all = ensure_batter_side_column(df_all)
     
     if df_all.empty:
+        render_game_panel(p_name)
         st.info("データが未登録か、GitHubからロードできませんでした。「投手データ登録・削除」タブからアップロードしてください。")
     else:
         if 'Data Source' not in df_all.columns:
@@ -2165,7 +2273,11 @@ elif page == "📊 分析フィードバック":
             
         if df_base.empty:
             with hero:
-                show_photo(p_name)
+                game_col, photo_col = st.columns([1, 2])
+                with game_col:
+                    render_game_panel(p_name)
+                with photo_col:
+                    show_photo(p_name)
             st.info("ℹ️ この条件に該当するデータがありません。")
         else:
             df_base = standardize_pitch_types(df_base)
@@ -2211,7 +2323,9 @@ elif page == "📊 分析フィードバック":
             df_pos_source['Pitch_No'] = df_pos_source.groupby('Date').cumcount() + 1
             
             with hero:
-                radar_col, photo_col = st.columns([3, 2])
+                game_col, radar_col, photo_col = st.columns([1.3, 3, 1.9])
+                with game_col:
+                    render_game_panel(p_name)
                 with radar_col:
                     # チーム平均も同じ期間・練習種別・機器で計算
                     team_df = prepare_data(df_all)
@@ -2514,3 +2628,327 @@ elif page == "📊 分析フィードバック":
                     render_spin_image(valid_df, c_dir, c_rev, c_eff, is_right_hand)
                 else:
                     st.info("ℹ️ この条件に該当する回転データがありません。")
+
+# --- 左メニュー(☰)構造 ---
+is_admin = st.session_state.get("is_admin", False)
+menu_items = ["🏠 ホーム", "📊 分析フィードバック", "⚖️ 比較分析"]
+if is_admin:
+    menu_items.append("📥 投手データ登録・削除")
+
+with st.sidebar:
+    st.markdown("### ⚾ 投球解析システム")
+    st.caption("管理者ログイン中" if is_admin else "ログイン中")
+    page = st.radio("メニュー", menu_items, key="nav_page", disabled=st.session_state['is_uploading'])
+
+    p_name = None
+    if page == "📊 分析フィードバック":
+        nav_df = visible_df()
+        tracked = set(nav_df['Player Name'].dropna().unique()) if 'Player Name' in nav_df.columns else set()
+        if tracked or game_pitchers():
+            st.divider()
+            names = tracked | set(game_pitchers())
+            if st.session_state.get("pitch_view_p") and not is_hidden(st.session_state["pitch_view_p"]):
+                names.add(st.session_state["pitch_view_p"])
+            names = sorted(names)
+            if "pitch_view_p" not in st.session_state and my_player() in names:
+                st.session_state["pitch_view_p"] = my_player()
+            p_name = st.selectbox("分析する選手", names, key="pitch_view_p")
+
+    st.divider()
+    if st.button("ログアウト", use_container_width=True, disabled=st.session_state['is_uploading']):
+        st.session_state.clear()
+        st.rerun()
+
+if page != "🏠 ホーム":
+    st.session_state.pop("featured_players", None)  # ホームに戻るたびに選び直す
+
+if page == "🏠 ホーム":
+    render_home_page()
+
+elif page == "⚖️ 比較分析":
+    render_compare_page()
+
+# ==========================================
+# 投手データ登録・削除（管理者のみ）
+# ==========================================
+elif page == "📥 投手データ登録・削除" and is_admin:
+    st.header("📝 投手データ管理（登録・削除）")
+    
+    if st.session_state['is_uploading']:
+        st.warning("⏳ **【現在：登録処理中（ロック中）】** データをGitHubへ一括保存しています。完了するまで他の操作や次の選手の選択はできません。")
+    else:
+        st.success("🟢 **【現在：登録可能】** 次の選手やファイルの選択が可能です。「一括登録する」ボタンを押してデータを登録してください。")
+
+    op_mode = st.radio(
+        "行う操作を選択してください",
+        ["📥 新規データの追加登録", "🗑️ 登録済みデータの選択削除", "🏟️ 試合データの登録・削除"],
+        horizontal=True,
+        key="pitch_manage_op_mode",
+        disabled=st.session_state['is_uploading']
+    )
+    
+    st.divider()
+
+    if op_mode == "📥 新規データの追加登録":
+        st.subheader("📥 投球データの複数ファイル一括アップロード")
+        
+        col_reg1, col_reg2 = st.columns(2)
+        with col_reg1:
+            target_player = st.selectbox(
+                "対象の選手を選択", 
+                sorted(VISIBLE_PLAYERS), 
+                key="pitch_reg_p",
+                disabled=st.session_state['is_uploading']
+            )
+        with col_reg2:
+            data_type = st.radio(
+                "練習種別（試合区別）", 
+                ["ブルペン", "シートBT"], 
+                horizontal=True, 
+                key="pitch_reg_type",
+                disabled=st.session_state['is_uploading']
+            )
+        
+        st.info("📌 計測機器はファイル名で判別します。ファイル名に「トラックマン」か「ラプソード」を入れてください。（例: 26.12.23_トラックマン.csv）")
+        
+        uploaded_files = st.file_uploader(
+            "投球データファイルを複数選択してアップロード (.csv / .xlsx)", 
+            type=['csv', 'xlsx', 'xls'], 
+            accept_multiple_files=True, 
+            key="pitch_file_uploader",
+            disabled=st.session_state['is_uploading']
+        )
+        
+        if uploaded_files:
+            st.info(f"📁 選択されたファイル数: {len(uploaded_files)}件（ファイル名から日付を自動判別します）")
+            
+            preview_data = []
+            for f in uploaded_files:
+                parsed_date = extract_date_from_filename(f.name)
+                preview_data.append({"ファイル名": f.name, "自動判別された日付": parsed_date, "計測機器": detect_device(f.name) or "❌ 判別できません"})
+            st.dataframe(pd.DataFrame(preview_data), use_container_width=True)
+            unknown = [f.name for f in uploaded_files if detect_device(f.name) is None]
+            if unknown:
+                st.error("ファイル名に「トラックマン」か「ラプソード」のどちらか一方を入れてから選び直してください: " + "、".join(unknown))
+            
+            if st.button("🚀 投球データを一括登録する", key="btn_save_pitch", disabled=st.session_state['is_uploading'] or bool(unknown), type="primary", use_container_width=True):
+                st.session_state['is_uploading'] = True
+                st.rerun()
+
+        if st.session_state['is_uploading'] and uploaded_files:
+            progress_bar = st.progress(0)
+            status_text = st.empty()
+            
+            try:
+                total_files = len(uploaded_files)
+                latest_db = load_data_from_github(GITHUB_PITCH_FILE_PATH)
+                updated_db = latest_db.copy() if not latest_db.empty else pd.DataFrame()
+                
+                success_count = 0
+                new_frames = []
+                replace_keys = set()
+                for idx, uploaded_file in enumerate(uploaded_files):
+                    file_name = uploaded_file.name
+                    target_date_str = extract_date_from_filename(file_name)
+                    data_source = detect_device(file_name)
+                    if data_source is None:
+                        raise ValueError(f"計測機器を判別できません: {file_name}")
+                    status_text.text(f"⏳ 処理中 ({idx+1}/{total_files}): {file_name} (日付: {target_date_str}) を処理しています...")
+                    
+                    file_ext = os.path.splitext(file_name)[-1].lower()
+                    if file_ext == '.csv':
+                        bytes_data = uploaded_file.getvalue()
+                        try:
+                            text_data = bytes_data.decode('utf-8')
+                        except UnicodeDecodeError:
+                            text_data = bytes_data.decode('shift-jis', errors='ignore')
+                            
+                        lines = text_data.splitlines()
+                        skip = 0
+                        for line_idx, line in enumerate(lines):
+                            if ('"No"' in line) or ('"Pitch Type"' in line) or ('PitchNo' in line):
+                                skip = line_idx
+                                break
+                                
+                        new_df = pd.read_csv(io.StringIO(text_data), skiprows=skip)
+                    else:
+                        temp_df = pd.read_excel(uploaded_file, nrows=15, header=None)
+                        skip = 0
+                        for line_idx, row in temp_df.iterrows():
+                            row_str = str(row.values)
+                            if 'No' in row_str or 'PitchType' in row_str or 'PitchNo' in row_str:
+                                skip = line_idx
+                                break
+                        uploaded_file.seek(0)
+                        new_df = pd.read_excel(uploaded_file, skiprows=skip)
+                        
+                    new_df = new_df.rename(columns=COLUMN_MAP)
+                    new_df['Player Name'] = target_player
+                    new_df['Date'] = target_date_str
+                    new_df['Data Type'] = data_type
+                    new_df['Data Source'] = data_source
+                    
+                    new_df = standardize_pitch_types(new_df)
+                    new_df = ensure_batter_side_column(new_df)
+                    
+                    cols_to_num = ['Spin Rate', 'Spin Efficiency', 'VB', 'HB', 'Velocity', 'RelHeight', 'RelSide', 'Extension', 'VertRelAngle']
+                    for c in cols_to_num:
+                        if c in new_df.columns:
+                            new_df[c] = pd.to_numeric(new_df[c].astype(str).str.replace('%', ''), errors='coerce')
+                    
+                    new_frames.append(new_df)
+                    replace_keys.add((target_date_str, "Rapsodo" in data_source))
+                        
+                    success_count += 1
+                    progress_bar.progress((idx + 1) / total_files)
+                
+                # 同じ選手・日付・種別・計測機器の登録済みデータだけを差し替える
+                if not updated_db.empty and all(col in updated_db.columns for col in ['Player Name', 'Date', 'Data Type']):
+                    sources = updated_db['Data Source'] if 'Data Source' in updated_db.columns else pd.Series("", index=updated_db.index)
+                    keys = zip(updated_db['Date'].astype(str).str[:10], sources.astype(str).str.contains("Rapsodo"))
+                    same = pd.Series([k in replace_keys for k in keys], index=updated_db.index)
+                    updated_db = updated_db[~(same & (updated_db['Player Name'] == target_player) & (updated_db['Data Type'] == data_type))]
+                updated_db = pd.concat([updated_db] + new_frames, ignore_index=True)
+                
+                status_text.text("💾 GitHubへデータを同期保存中...")
+                success, message = save_to_github_direct(updated_db, GITHUB_PITCH_FILE_PATH, f"Batch add pitch data for {target_player}")
+                
+                if success:
+                    st.success(f"🎉 すべてのファイル ({success_count}件) の登録が正常に完了しました！次の選手を選択できるようになりました。")
+                    st.balloons()
+                else:
+                    st.error(f"❌ GitHubへの保存に失敗しました: {message}")
+                    
+            except Exception as e:
+                st.error(f"❌ 処理中にエラーが発生しました: {e}")
+            finally:
+                st.session_state['is_uploading'] = False
+                time.sleep(1.5)
+                st.rerun()
+    elif op_mode == "🏟️ 試合データの登録・削除":
+        render_game_admin()
+    else:
+        st.subheader("🗑️ 登録済みデータの選択・完全削除")
+        
+        db_df = load_data_from_github(GITHUB_PITCH_FILE_PATH)
+        db_df = standardize_pitch_types(db_df)
+        
+        if db_df.empty:
+            st.warning("現在、データベースに登録済みのデータが見つかりません。")
+        else:
+            db_df['Date'] = db_df['Date'].astype(str)
+            if 'Data Source' not in db_df.columns:
+                db_df['Data Source'] = "標準"
+            else:
+                db_df['Data Source'] = db_df['Data Source'].fillna("標準")
+                
+            registered_players = sorted(n for n in db_df['Player Name'].dropna().unique().tolist() if not is_hidden(n))
+            
+            del_selected_player = st.selectbox("1. 削除対象の選手を選択してください", registered_players, key="del_p_select")
+            player_records = db_df[db_df['Player Name'] == del_selected_player]
+            
+            group_keys = ['Date', 'Data Type', 'Data Source']
+            sessions = player_records.groupby(group_keys).size().reset_index(name='投球数')
+            
+            if sessions.empty:
+                st.info(f"ℹ️ {del_selected_player} の登録データはありません。")
+            else:
+                session_options = []
+                for idx, r in sessions.iterrows():
+                    session_options.append(f"{r['Date']} | {r['Data Type']} | {r['Data Source']} ({r['投球数']}球)")
+                
+                del_selected_session = st.selectbox("2. 削除するデータ項目を選択してください", session_options, key="del_s_select")
+                
+                sel_idx = session_options.index(del_selected_session)
+                target_session = sessions.iloc[sel_idx]
+                
+                s_date = target_session['Date']
+                s_type = target_session['Data Type']
+                s_source = target_session['Data Source']
+                
+                delete_target_mask = (
+                    (db_df['Player Name'] == del_selected_player) & 
+                    (db_df['Date'] == s_date) & 
+                    (db_df['Data Type'] == s_type) & 
+                    (db_df['Data Source'] == s_source)
+                )
+                
+                target_df = db_df[delete_target_mask]
+                
+                st.markdown("---")
+                st.subheader("🎯 削除の細かさを指定")
+                
+                del_scope = st.radio(
+                    "削除の範囲を選択してください",
+                    ["選択したセッションの全データを一括削除", "指定した球種のみ削除", "特定の球を複数選んで削除 (複数選択可)"],
+                    key="del_scope_option"
+                )
+                
+                final_delete_mask = delete_target_mask.copy()
+                
+                if del_scope == "選択したセッションの全データを一括削除":
+                    st.error(f"🚨 **削除内容確認**: 【{del_selected_player}】 の **{s_date} ({s_type} / {s_source})** 全 {len(target_df)} 件を削除します。")
+                
+                elif del_scope == "指定した球種のみ削除":
+                    if 'Pitch Type' in target_df.columns:
+                        avail_types = sort_pitch_types(target_df['Pitch Type'].dropna().unique().tolist())
+                        sel_pt = st.selectbox("削除したい球種を選択", avail_types, key="del_pt_select")
+                        
+                        final_delete_mask = delete_target_mask & (db_df['Pitch Type'] == sel_pt)
+                        del_cnt = len(db_df[final_delete_mask])
+                        st.error(f"🚨 **削除内容確認**: 【{del_selected_player}】 の **{s_date} ({s_type})** から **球種: {sel_pt}** ({del_cnt}件) を削除します。")
+                    else:
+                        st.warning("球種データが見つからないため一括削除を行います。")
+                elif del_scope == "特定の球を複数選んで削除 (複数選択可)":
+                    preview_df = target_df.reset_index()
+                    
+                    row_options = preview_df['index'].tolist()
+                    def format_row(row_idx):
+                        r = preview_df[preview_df['index'] == row_idx].iloc[0]
+                        pt = r['Pitch Type'] if 'Pitch Type' in r and pd.notna(r['Pitch Type']) else '不明'
+                        vel = f"{r['Velocity']} km/h" if 'Velocity' in r and pd.notna(r['Velocity']) else ''
+                        return f"ID:{row_idx} - 球種:{pt} {vel}"
+                    selected_row_indices = st.multiselect(
+                        "削除したい球（1球または複数球）を選択してください",
+                        options=row_options,
+                        format_func=format_row,
+                        key="del_rows_multiselect"
+                    )
+                    
+                    if selected_row_indices:
+                        final_delete_mask = db_df.index.isin(selected_row_indices)
+                        st.error(f"🚨 **削除内容確認**: 選択された {len(selected_row_indices)} 件の投球データを削除します。")
+                    else:
+                        final_delete_mask = pd.Series(False, index=db_df.index)
+                        st.info("💡 上記の選択ボックスから削除したい球を選択してください。")
+                st.markdown("---")
+                st.write("▼ 削除対象となるデータのプレビュー")
+                st.dataframe(db_df[final_delete_mask][['Player Name', 'Date', 'Data Type', 'Pitch Type', 'Velocity']].head(10), use_container_width=True)
+                
+                confirm_check = st.checkbox("上記データを削除することを確認しました", key="del_final_check")
+                
+                if st.button("🚨 このデータを完全に削除する", key="btn_execute_delete", disabled=(not confirm_check or not final_delete_mask.any()), type="primary", use_container_width=True):
+                    with st.spinner("GitHub上のデータベースから削除を実行中..."):
+                        try:
+                            cleaned_db = db_df[~final_delete_mask]
+                            success, msg = save_to_github_direct(cleaned_db, GITHUB_PITCH_FILE_PATH, f"Delete pitch data: {del_selected_player}")
+                            
+                            if success:
+                                st.success("🎉 データの削除が正常に完了しました！")
+                                time.sleep(1)
+                                st.rerun()
+                            else:
+                                st.error(f"❌ 削除データの失敗: {msg}")
+                        except Exception as ex:
+                            st.error(f"❌ 削除処理エラー: {ex}")
+
+# ==========================================
+# 分析フィードバック
+# ==========================================
+elif page == "📊 分析フィードバック":
+    st.markdown(f'<div class="page-banner">📊 投球解析フィードバック ｜ {html.escape(str(p_name or ""))}</div>', unsafe_allow_html=True)
+    tab_track, tab_game = st.tabs(["📈 トラッキングデータ", "🏟️ 試合詳細成績"])
+    with tab_track:
+        render_tracking_analysis(p_name)
+    with tab_game:
+        render_game_detail(p_name)
