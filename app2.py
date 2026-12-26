@@ -101,6 +101,43 @@ GITHUB_TOKEN = (
 GITHUB_REPO = "sakanatama-hub/Pitching-feedback"  
 GITHUB_PITCH_FILE_PATH = "data/pitch_data.xlsx"
 
+PLAYER_HANDS = {
+    "#11 大栄 陽斗": "右", "#12 村上 崚久": "右", "#13 細川 拓哉": "右", 
+    "#14 ヴァデルナ・フェルガス": "左", "#15 渕上 佳輝": "右", "#16 後藤 凌寿": "右", 
+    "#17 加藤 泰靖": "右", "#18 市川 祐": "右", "#19 高尾 響": "右", 
+    "#20 嘉陽 宗一郎": "右", "#21 池村 健太郎": "左", "#30 平野 大智": "右"
+}
+
+# 表記が違っても必ず同一人物として扱う選手(名前にこの文字が入っていれば、右の名前に統一する)
+SAME_PERSON = {
+    "村上": "#12 村上 崚久",
+    "デルナ": "#14 ヴァデルナ・フェルガス",
+    "フェルガス": "#14 ヴァデルナ・フェルガス", "フエルガス": "#14 ヴァデルナ・フェルガス"
+}
+
+def compact_name(value):
+    """背番号・空白・記号を除いた名前(比較用)"""
+    s = unicodedata.normalize('NFKC', str(value))
+    return re.sub(r"[\s・･.,#\d]", "", s)
+
+ROSTER_BY_NAME = {compact_name(n): n for n in PLAYER_HANDS}
+
+def unify_name(value):
+    """選手名の表記ゆれを PLAYER_HANDS の名前に統一する"""
+    if pd.isna(value):
+        return value
+    key = compact_name(value)
+    for word, name in SAME_PERSON.items():
+        if word in key:
+            return name
+    return ROSTER_BY_NAME.get(key, " ".join(str(value).split()))
+
+def unify_name_columns(df, columns):
+    for c in columns:
+        if c in df.columns:
+            df[c] = df[c].astype(object).map(unify_name)
+    return df
+
 # 🖼️ シルエット画像のRaw URL
 SILHOUETTE_IMAGE_URL = "https://raw.githubusercontent.com/sakanatama-hub/Pitching-feedback/main/data/assets%3Arelease_silhouette.png"
 # 🖼️ エクステンション用横向きイラストのRaw URL
@@ -254,7 +291,7 @@ def load_data_from_github(file_path):
         df = pd.read_excel(io.BytesIO(file_res.content))
         
         df = standardize_pitch_types(df)
-        return df
+        return unify_name_columns(df, ['Player Name'])
     else:
         return pd.DataFrame()
 
@@ -301,13 +338,6 @@ if 'pitch_df' not in st.session_state:
 
 if 'is_uploading' not in st.session_state:
     st.session_state['is_uploading'] = False
-
-PLAYER_HANDS = {
-    "#11 大栄 陽斗": "右", "#12 村上 崚久": "右", "#13 細川 拓哉": "右", 
-    "#14 ヴァデルナ・フェルガス": "左", "#15 渕上 佳輝": "右", "#16 後藤 凌寿": "右", 
-    "#17 加藤 泰靖": "右", "#18 市川 祐": "右", "#19 高尾 響": "右", 
-    "#20 嘉陽 宗一郎": "右", "#21 池村 健太郎": "左", "#30 平野 大智": "右"
-}
 
 # 画面に表示しない選手(データはGitHubに残ります。戻すときはここから名前を消す)
 HIDDEN_PLAYERS = ["大栄"]
@@ -777,11 +807,13 @@ def get_player_photo_b64(name):
     return None
 
 def show_photo(name, height=360):
+    """写真の縦横比に関係なく、必ず同じ高さの枠で表示する(写真は切り取らない)"""
     data = get_player_photo_b64(name)
     if data:
-        st.markdown(f'<div style="background:#0d0d0d;border-radius:14px;text-align:center;overflow:hidden"><img src="data:image/jpeg;base64,{data}" style="max-width:100%;max-height:{height}px;display:block;margin:0 auto"></div>', unsafe_allow_html=True)
+        inner = f'<img src="data:image/jpeg;base64,{data}" style="width:100%;height:100%;object-fit:contain;display:block">'
     else:
-        st.info(f"📷 {name} の写真が見つかりません。")
+        inner = f'<div style="color:#cfd8e6;font-size:13px;padding:12px;text-align:center">📷<br>{html.escape(str(name))}<br>写真が見つかりません</div>'
+    st.markdown(f'<div style="background:#0d0d0d;border-radius:14px;overflow:hidden;height:{height}px;display:flex;align-items:center;justify-content:center">{inner}</div>', unsafe_allow_html=True)
 
 def prepare_data(df):
     """数値変換・球種の統一などをまとめて行う"""
@@ -868,7 +900,7 @@ def team_scores(team_df, source_filter="両方"):
     table = pd.DataFrame(rows)
     return [None if pd.isna(v) else float(v) for v in table.mean()]
 
-def render_ability_chart(df_all_src, df_track, df_spin, key, team=None, color="#ff3b5c", compact=False):
+def render_ability_chart(df_all_src, df_track, df_spin, key, team=None, color="#ff3b5c", compact=False, height=None):
     items = ability_values(df_all_src, df_track, df_spin)
     short = {"ストレート球速": "球速", "リリース安定(左右)": "左右安定", "リリース安定(上下)": "上下安定",
              "球種幅": "球種幅", "ストレート回転効率": "回転効率", "リリース角度の近さ": "角度差"}
@@ -893,7 +925,7 @@ def render_ability_chart(df_all_src, df_track, df_spin, key, team=None, color="#
                                   hovertemplate='本人 %{r:.1f}<extra></extra>'))
     margin = dict(l=48, r=48, t=80, b=78) if compact else dict(l=110, r=110, t=75, b=95)
     fig.update_layout(
-        height=400 if compact else 470, margin=margin, paper_bgcolor='#0b1730', font=dict(color='#e8f0ff'),
+        height=height or (400 if compact else 470), margin=margin, paper_bgcolor='#0b1730', font=dict(color='#e8f0ff'),
         title=dict(text=f"<span style='font-size:11px;color:#8fb4ff'>ABILITY CHART</span><br><b>総合 <span style='color:#ffd166'>{total}</span></b>",
                    x=0.04, y=0.96, font=dict(size=20, color='#ffffff')),
         legend=dict(orientation='h', yref='container', yanchor='bottom', y=0.01, xanchor='center', x=0.5),
@@ -926,8 +958,8 @@ def render_featured_player(df):
         st.session_state["featured_players"] = (([mine] if mine else []) + pool)[:5]
     for col, name in zip(st.columns(5), st.session_state["featured_players"]):
         with col:
-            show_photo(name, height=200)
-            st.markdown(f'<div style="text-align:center;font-size:16px;font-weight:800;margin:6px 0">{html.escape(name)}</div>', unsafe_allow_html=True)
+            show_photo(name, height=260)
+            st.markdown(f'<div style="display:flex;align-items:center;justify-content:center;text-align:center;height:46px;line-height:1.35;font-size:15px;font-weight:800;margin:4px 0">{html.escape(name)}</div>', unsafe_allow_html=True)
             st.button("個人分析へ ▶", key=f"btn_featured_{player_number(name)}", type="primary", use_container_width=True,
                       on_click=go_to_analysis, args=(name,))
 
@@ -1771,7 +1803,7 @@ def load_game_data():
     file_res = requests.get(res.json()["download_url"], timeout=30)
     if file_res.status_code != 200:
         raise RuntimeError(f"試合データを読み込めませんでした（{file_res.status_code}）")
-    return pd.read_excel(io.BytesIO(file_res.content))
+    return unify_name_columns(pd.read_excel(io.BytesIO(file_res.content)), ['投手名'] + RESPONSIBLE_COLS)
 
 def save_game_data(df, message):
     url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{GITHUB_GAME_FILE_PATH}"
@@ -1807,7 +1839,7 @@ def game_pitchers():
     return sorted(n for n in df['投手名'].dropna().unique() if not is_hidden(n))
 
 def clean_name(value):
-    return " ".join(str(value).split()) if pd.notna(value) else value
+    return unify_name(value)
 
 def read_game_table(file):
     """Excel(.xlsx/.xls)とCSVの両方を読み込む。CSVはUTF-8とShift-JISに対応"""
@@ -1984,15 +2016,17 @@ def format_stat(item, value):
     return f"{int(value)}"
 
 # ---------- 表示 ----------
+HERO_HEIGHT = 520  # 分析画面の「試合成績・能力図・写真」の縦の大きさ(ここを変えると3つとも変わる)
+
 def render_game_panel(name):
     """能力図の左に出す試合成績"""
     games = game_df()
     stats = game_stats(games, name) if not games.empty else None
     items = ["登板数", "先発数", "中継ぎ数", "投球イニング", "球数", "打者数", "被打率", "被長打率", "防御率", "勝率"]
-    rows = "".join(f'<div style="display:flex;justify-content:space-between;align-items:baseline;padding:6px 0;border-bottom:1px solid rgba(143,180,255,.18)">'
-                   f'<span style="font-size:13px;color:#a9c4f5">{i}</span><b style="font-size:21px">{format_stat(i, stats.get(i)) if stats else "–"}</b></div>' for i in items)
+    rows = "".join(f'<div style="display:flex;flex:1;justify-content:space-between;align-items:center;gap:6px;white-space:nowrap;line-height:1.2;border-bottom:1px solid rgba(143,180,255,.18)">'
+                   f'<span style="font-size:clamp(11px,.9vw,13px);color:#a9c4f5">{i}</span><b style="font-size:clamp(15px,1.4vw,21px)">{format_stat(i, stats.get(i)) if stats else "–"}</b></div>' for i in items)
     note = "登録した全試合の通算" if stats else "試合データがありません"
-    st.markdown(f'<div style="background:#0b1730;color:#fff;border-radius:16px;padding:14px 18px">'
+    st.markdown(f'<div style="background:#0b1730;color:#fff;border-radius:16px;padding:14px 16px;height:{HERO_HEIGHT}px;box-sizing:border-box;display:flex;flex-direction:column;overflow:hidden">'
                 f'<div style="font-size:11px;color:#8fb4ff">GAME STATS</div><div style="font-weight:800;margin-bottom:4px">試合成績</div>{rows}'
                 f'<div style="font-size:11px;opacity:.6;margin-top:8px">{note}</div></div>', unsafe_allow_html=True)
 
@@ -2391,7 +2425,7 @@ def render_tracking_analysis(p_name):
                 with game_col:
                     render_game_panel(p_name)
                 with photo_col:
-                    show_photo(p_name)
+                    show_photo(p_name, height=HERO_HEIGHT)
             st.info("ℹ️ この条件に該当するデータがありません。")
         else:
             df_base = standardize_pitch_types(df_base)
@@ -2448,9 +2482,9 @@ def render_tracking_analysis(p_name):
                     if view_type != "両方（すべて表示）":
                         team_df = team_df[team_df['Data Type'] == view_type.replace("のみ", "")]
                     base, pos, spin = split_sources(prepare_data(df_base), source_filter)
-                    render_ability_chart(base, pos, spin, "ability_radar", team=team_scores(team_df, source_filter))
+                    render_ability_chart(base, pos, spin, "ability_radar", team=team_scores(team_df, source_filter), height=HERO_HEIGHT)
                 with photo_col:
-                    show_photo(p_name, height=440)
+                    show_photo(p_name, height=HERO_HEIGHT)
 
             # --- 共通の月ごとのカラーマップ定義（全グラフで統一） ---
             if 'Date' in df_pos_source.columns and not df_pos_source['Date'].dropna().empty:
